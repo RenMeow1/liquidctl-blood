@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+// Use a fixed decoder and argument vector. A filename is never a shell command.
+priv fn convert_image(path: str, width: u64, height: u64, rotation: u8, gif: bool) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || rotation > 3 {
+        fail Error { message: "invalid LCD dimensions or rotation" }
+    }
+    let file = std.sys.Fs.read_regular_bounded(path, 134217728) ?? fail Error { message: "cannot read image $path" }
+    let b = file.view_of()
+    if b.len < 4 { fail Error { message: "truncated image" } }
+    let codec = if b[0] == 'G' && b[1] == 'I' && b[2] == 'F' { "gif" }
+        else if b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' { "png" }
+        else if b[0] == 255 && b[1] == 216 { "jpeg" }
+        else if b[0] == 'B' && b[1] == 'M' { "bmp" }
+        else { fail Error { message: "expected a GIF, PNG, JPEG or BMP" } }
+    if gif && codec != "gif" { fail Error { message: "expected an animated GIF" } }
+    let cmd = std.sys.command("magick")
+    let name = if path.starts_with("/") || (path.len() > 1 && path.byte(1) == ':') { path.clone() } else { "./$path" }
+    let size = "${width}x$height"
+    cmd.timeout_ns = 60000000000
+    cmd.args = ["-limit", "memory", "256MiB", "-limit", "disk", "512MiB"]
+    if gif {
+        cmd.args.append_cloned(["$codec:$name", "-coalesce"])
+    } else {
+        cmd.args.push("$codec:${name}[0]")
+    }
+    cmd.args.append_cloned(["-filter", "Catrom", "-resize"])
+    if width != height {
+        cmd.args.append_cloned(["$size^", "-gravity", "center", "-extent", size.clone()])
+    } else { cmd.args.push("$size!") }
+    if rotation > 0 { cmd.args.append_cloned(["-rotate", "${rotation.to_u64() * 90}"]) }
+    if gif { cmd.args.append_cloned(["-loop", "0", "gif:-"]) }
+    else { cmd.args.append_cloned(["-depth", "8", "rgb:-"]) }
+    let limit = if gif { 24319999 } else { width * height * 3 }
+    let result = std.sys.run_bytes(cmd, limit + 1) ?? fail Error { message: "LCD images require ImageMagick 7 (magick)" }
+    if result.status != .Code(0) || result.truncated || result.timed_out || result.stdout.is_empty() ||
+        result.stdout.len() > limit || (!gif && result.stdout.len() != limit) {
+        fail Error { message: "invalid or oversized LCD image: $path" }
+    }
+    move result.stdout
+}
+
+priv fn image_rgb(path: str, width: u64, height: u64) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    convert_image(path, width, height, 0, false)?
+}
+
+pub fn image_gif(path: str, size: u64, orientation: u8) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    convert_image(path, size, size, orientation, true)?
+}

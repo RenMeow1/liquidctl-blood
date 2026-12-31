@@ -1,0 +1,196 @@
+// Kraken Z LCD setup, image conversion and bulk transfers.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const NZ_MEMORY_KIB: u64 = 24320
+
+priv fn nz_screen(pid: u16, mut io: Transport, a: Action) needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    match a.mode {
+        "brightness" | "orientation" | "gif" | "static" => {
+            if a.value.is_none() { fail Error { message: "missing screen value" } }
+        }
+        "liquid" => (),
+        _ => fail Error { message: "unknown screen mode ${a.mode}" }
+    }
+    let value = a.value ?? ""
+    let lcd = nzxt_parse_lcd_info(nz_request(mut io, [0x30, 1], 27)?)?
+    if lcd.orientation > 3 { fail Error { message: "invalid LCD orientation" } }
+    match a.mode {
+        "brightness" => {
+            let percent = std.num.parse_u64(value) ?? 101
+            if percent > 100 { fail Error { message: "brightness must be in 0..=100" } }
+            nz_send(mut io, [0x30, 2, 1, percent.to_u8(), 0, 0, 1, lcd.orientation])?
+        }
+        "orientation" => {
+            let degrees = std.num.parse_u64(value) ?? 360
+            if degrees > 270 || degrees % 90 != 0 { fail Error { message: "expected 0, 90, 180 or 270 degrees" } }
+            nz_send(mut io, [0x30, 2, 1, lcd.brightness, 0, 0, 1, (degrees / 90).to_u8()])?
+        }
+        "liquid" => nz_switch(mut io, 0, 2)?,
+        _ => {
+            let fw2 = false
+            if pid == 0x300e {
+                io.clear()?
+                let fw = nzxt_parse_firm_info(nz_request(mut io, [0x10, 1], 20)?)?
+                fw2 = fw[0] == 2
+            }
+            let size: u64 = match pid { 0x3008 => 320, 0x300c | 0x3012 => 640, _ => 240 }
+            let chunk: u64 = if pid == 0x3008 { 512 } else { 2097152 }
+            if a.mode == "gif" {
+                if fw2 { fail Error { message: "GIF is unsupported on Kraken 2023 firmware v2" } }
+                let gif = image_gif(value, size, lcd.orientation)?
+                nz_upload(mut io, 1, gif, chunk)?
+            } else {
+                let rgb = image_rgb(value, size, size)?
+                let pixels = nz_pixels(rgb, size, lcd.orientation, fw2)?
+                nz_upload(mut io, if fw2 { 6 } else { 2 }, pixels, chunk)?
+            }
+        }
+    }
+}
+
+// Resolve each display pixel to a source pixel in the unrotated RGB frame.
+priv fn nz_pixels(src: Vec<u8>, size: u64, rotation: u8, rgb565: bool) -> Vec<u8> fails { Error } {
+    if size == 0 || size > 640 || src.len() != size * size * 3 || rotation > 3 {
+        fail Error { message: "invalid Kraken RGB frame" }
+    }
+    let data: Vec<u8> = Vec.with_capacity(size * size * if rgb565 { 2 } else { 4 })
+    for y in 0..size {
+        for x in 0..size {
+            let i = 3 * match rotation {
+                1 => (size - 1 - x) * size + y,
+                2 => (size - 1 - y) * size + size - 1 - x,
+                3 => x * size + size - 1 - y,
+                _ => y * size + x
+            }
+            let r = src[i]
+            let g = src[i + 1]
+            let b = src[i + 2]
+            if rgb565 {
+                data.push((r & 0xf8) | (g >> 5))
+                data.push(((g & 0x1c) << 3) | (b >> 3))
+            } else {
+                data.push_bytes([r, g, b, 0])
+            }
+        }
+    }
+    move data
+}
+
+priv fn nz_exchange(mut io: Transport, cmd: [u8], minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    nz_send(mut io, cmd)?
+    io.read_min(64, minimum)?
+}
+
+priv fn nz_switch(mut io: Transport, index: u8, mode: u8) needs { Native } fails { Error } {
+    let msg = nz_exchange(mut io, [0x38, 1, mode, index], 15)?
+    if msg[14] != 1 { fail Error { message: "LCD mode change rejected" } }
+}
+
+priv fn nz_transfer(mut io: Transport, header: Vec<u8>, data: Vec<u8>, chunk: u64) needs { Native } fails { Error } {
+    io.bulk(header)?
+    let offset: u64 = 0
+    while offset < data.len() {
+        let end = std.num.min(offset + chunk, data.len())
+        io.bulk(data.view_range(offset, end))?
+        offset = end
+    }
+}
+
+priv fn nz_upload(mut io: Transport, kind: u8, data: Vec<u8>, chunk: u64) needs { Native } fails { Error } {
+    if data.len() > NZ_MEMORY_KIB * 1024 - 20 { fail Error { message: "image exceeds LCD memory" } }
+    let header: Vec<u8> = [
+        0x12, 0xfa, 1, 0xe8, 0xab, 0xcd, 0xef, 0x98, 0x76, 0x54, 0x32, 0x10, kind, 0, 0, 0
+    ]
+    header.push_u32_le(data.len().to_u32())
+    let size = (header.len() + data.len() + 1023) / 1024
+    io.prepare_bulk()?
+    if kind == 6 {
+        // Firmware v2 needs both frame buffers populated after initialization.
+        for _ in 0..2u64 {
+            let _ = nz_exchange(mut io, [0x36, 1, 0, 1, 6], 1)?
+            nz_transfer(mut io, header, data, chunk)?
+            let _ = nz_exchange(mut io, [0x36, 2], 1)?
+        }
+        return
+    }
+    let index = nz_allocate(mut io, size)?
+    let _ = nz_exchange(mut io, [0x36, 1, index], 1)?
+    nz_transfer(mut io, header, data, chunk)?
+    nz_send(mut io, [0x36, 2])?
+    nz_switch(mut io, index, 4)?
+}
+
+@derive(Copy)
+priv struct NzBucket {
+    start: u64
+    size: u64
+    used: bool
+}
+
+priv fn nz_delete(mut io: Transport, index: u8) -> bool needs { Native } fails { Error } {
+    let reply = nz_request(mut io, [0x32, 2, index], 15)?
+    reply[14] == 1
+}
+
+priv fn nz_allocate(mut io: Transport, size: u64) -> u8 needs { Native } fails { Error } {
+    let _ = nz_exchange(mut io, [0x36, 3], 1)?
+    let slots: Vec<NzBucket> = []
+    for i in 0..16u8 {
+        let msg = nz_exchange(mut io, [0x30, 4, i], 21)?
+        let start = le(msg, 17)?.to_u64()
+        let length = le(msg, 19)?.to_u64()
+        if start + length > NZ_MEMORY_KIB { fail Error { message: "invalid LCD bucket metadata" } }
+        let used = for offset in 15..msg.len() {
+            if msg[offset] != 0 { break true }
+        } else { false }
+        slots.push(NzBucket { start, size: length, used })
+    }
+    let first = slots.find_index { slot => !slot.used } ?? 0
+    let chosen: Option<u8> = .None
+    for i in first..slots.len() {
+        let id = i.to_u8()
+        if nz_delete(mut io, id)? && (!slots[i].used || nz_delete(mut io, id)?) {
+            chosen = .Some(id)
+            break
+        }
+    }
+    let index = chosen ?? fail Error { message: "no LCD bucket available" }
+    let start: u64 = 0
+    if nz_placement(slots, index.to_u64(), size) is .Some(offset) {
+        start = offset
+    } else {
+        // Switch to the built-in screen before reclaiming fragmented storage.
+        nz_switch(mut io, 0, 2)?
+        for i in 0..16u8 {
+            if !nz_delete(mut io, i)? { fail Error { message: "could not free LCD bucket $i" } }
+        }
+        index = 0
+    }
+    let setup: Vec<u8> = [0x32, 1, index, index + 1]
+    setup.push_u16_le(start.to_u16())
+    setup.push_u16_le(size.to_u16())
+    setup.push(1)
+    let reply = nz_exchange(mut io, setup, 15)?
+    if reply[14] != 1 { fail Error { message: "LCD bucket allocation rejected" } }
+    index
+}
+
+priv fn nz_placement(slots: Vec<NzBucket>, index: u64, size: u64) -> Option<u64> {
+    let end: u64 = 0
+    for i in 0..slots.len() {
+        if i != index && slots[i].used { end = std.num.max(end, slots[i].start + slots[i].size) }
+    }
+    let offsets: [u64; 3] = [slots[index].start, end, 0]
+    for offset in offsets {
+        if offset + size > NZ_MEMORY_KIB { continue }
+        let free = for i in 0..slots.len() {
+            let slot = slots[i]
+            if i != index && slot.used && offset + size > slot.start && offset < slot.start + slot.size {
+                break false
+            }
+        } else { true }
+        if free { return .Some(offset) }
+    }
+    .None
+}

@@ -1,0 +1,114 @@
+// Copyright (C) 2021 Andrew Udvare, Aapo Kössi and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn msi_firmware_report(mut io: Transport, cmd: u8, minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let p: Vec<u8> = Vec.filled(64, 0xcc)
+    p[0] = 1
+    p[1] = cmd
+    io.clear()?
+    io.write(p)?
+    let r = io.read_min(64, minimum)?
+    if r[0] != 1 { fail Error { message: "unexpected Coreliquid firmware report ID" } }
+    move r
+}
+
+pub fn coreliquid_model_index(mut io: Transport) -> u8 needs { Native } fails { Error } {
+    msi_firmware_report(mut io, 0xb1, 3)?[2]
+}
+
+@derive(Eq, Copy)
+pub struct CoreliquidVersion { pub major: u8, pub minor: u8 }
+
+/// Preserve liquidctl's numeric presentation of the two nibbles.
+pub fn CoreliquidVersion.number(v: CoreliquidVersion) -> u32 {
+    v.major.to_u32() << (4 + (v.minor & 15).to_u32())
+}
+
+pub fn coreliquid_firmware(mut io: Transport, ldrom: bool) -> CoreliquidVersion needs { Native } fails { Error } {
+    let cmd: u8 = if ldrom { 0xb6 } else { 0xb0 }
+    let n = msi_firmware_report(mut io, cmd, 3)?[2]
+    CoreliquidVersion { major: n >> 4, minor: n & 15 }
+}
+
+pub fn coreliquid_firmware_checksum(mut io: Transport, ldrom: bool) -> u16 needs { Native } fails { Error } {
+    be(msi_firmware_report(mut io, if ldrom { 0xb4 } else { 0xb0 }, 10)?, 8)?
+}
+
+pub fn coreliquid_display_version(mut io: Transport) -> u8 needs { Native } fails { Error } {
+    msi_query(mut io, 0xf1, 3)?[2]
+}
+
+@derive(Copy, Eq)
+pub enum CoreliquidImage { Gif, Banner, M481 }
+
+pub fn coreliquid_display_checksum(mut io: Transport, image: CoreliquidImage) -> u16 needs { Native } fails { Error } {
+    let cmd: u8 = match image { .Gif => 0xc2, .Banner => 0xd2, .M481 => 0xf1 }
+    le(msi_query(mut io, cmd, 4)?, 2)?
+}
+
+pub fn coreliquid_monitor(mut io: Transport) -> Vec<u8> needs { Native } fails { Error } {
+    io.clear()?
+    let p = io.feature(0xd0, 64)?
+    if p.len() != 64 || p[0] != 0xd0 { fail Error { message: "invalid Coreliquid monitor report" } }
+    move p
+}
+
+pub fn coreliquid_led_global(mut io: Transport) -> bool needs { Native } fails { Error } {
+    let r = msi_firmware_report(mut io, 0xba, 64)?
+    let p: Vec<u8> = Vec.filled(64, 0xcc)
+    p[0] = 1
+    p[1] = 0x5a
+    p[6] = r[6]
+    if r[6] > 1 || r != p { fail Error { message: "malformed global LED reply" } }
+    r[6] == 1
+}
+
+pub fn coreliquid_led_pe0(mut io: Transport) -> bool needs { Native } fails { Error } {
+    let p: Vec<u8> = Vec.filled(64, 0xcc)
+    p[0] = 0xfa
+    p[1] = 0xa0
+    p[9] = 1
+    p[10] = 0xf2
+    io.clear()?
+    io.write(p)?
+    let r = io.read_min(64, 64)?
+    if r.len() != 64 || r[0] != 0xfa || r[1] != 0xa0 || r[2] != 0xcd || r[9] != 1 || r[10] != 0xf2 || r[11] > 1 ||
+        r.slice(23, 30) != Vec.filled(7, 0u8) || r.slice(30, 64) != Vec.filled(34, 0xccu8) {
+        fail Error { message: "malformed PE0 LED reply" }
+    }
+    r[11] == 1
+}
+
+@derive(Copy)
+pub enum CoreliquidControl {
+    Buzzer { pattern: u8, hz: u16 },
+    GlobalLighting(bool),
+    Volume { main: u8, left: u8, right: u8 }
+}
+
+pub fn CoreliquidControl.report(c: CoreliquidControl) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled(64, 0)
+    p[0] = 1
+    match c {
+        .Buzzer { pattern, hz } => {
+            p[1] = 0xc2
+            p[7] = pattern
+            p.put_u16_le(8, hz)
+        },
+        .GlobalLighting(on) => { p[1] = 0xbb; if on { p[6] = 1 } },
+        .Volume { main, left, right } => {
+            p[1] = 0xc0
+            p[2] = std.num.min(main, 100)
+            p[3] = std.num.min(left, 100)
+            p[4] = std.num.min(right, 100)
+            for i in 5..64u64 { p[i] = 0xcc }
+        }
+    }
+    move p
+}
+
+pub fn CoreliquidControl.apply(command: CoreliquidControl, d: Device, o: Options)
+    needs { Native, std.sys.Fs } fails { Error } {
+    d.with_coreliquid(o) { mut c => c.control(command)? }?
+}

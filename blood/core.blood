@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+@derive(Eq, Show)
+pub struct Device {
+    pub description: str = ""
+    pub vendor_id: u16 = 0
+    pub product_id: u16 = 0
+    pub release_number: Option<u16> = .None
+    pub serial_number: Option<str> = .None
+    pub bus: str = ""
+    pub address: str = ""
+    pub port: Option<Vec<u8>> = .None
+    pub driver: str = ""
+    pub experimental: bool = false
+    pub hwmon: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct Filter {
+    pub description: Option<str> = .None
+    pub vendor: Option<u16> = .None
+    pub product: Option<u16> = .None
+    pub release: Option<u16> = .None
+    pub serial: Option<str> = .None
+    pub bus: Option<str> = .None
+    pub address: Option<str> = .None
+    pub usb_port: Option<Vec<u8>> = .None
+    pub device: Option<u64> = .None
+    pub pick: Option<u64> = .None
+}
+
+pub struct Options {
+    pub verbose: bool = false
+    pub debug: bool = false
+    pub direct_access: bool = false
+    pub non_volatile: bool = false
+    pub single_12v_ocp: bool = false
+    pub legacy_690lc: bool = false
+    pub unsafe_features: Vec<str> = []
+    pub pump_mode: Option<str> = .None
+    pub fan_mode: Map<u8,str> = Map.new()
+    pub temperature_sensor: Option<u8> = .None
+    pub speed: Option<str> = .None
+    pub backward: bool = false
+    pub time_per_color: Option<u16> = .None
+    pub time_off: Option<u16> = .None
+    pub alert_threshold: Option<u8> = .None
+    pub alert_color: Option<Vec<u8>> = .None
+    pub start_led: Option<u16> = .None
+    pub maximum_leds: Option<u16> = .None
+    pub transition_ticks: Option<u8> = .None
+    pub stable_ticks: Option<u8> = .None
+    pub orientation: Option<u8> = .None
+    pub brightness: Option<u8> = .None
+}
+
+pub fn Options.require(o: Options, feature: str) fails { Error } {
+    if !o.unsafe_features.contains(feature) { fail Error { message: "requires --unsafe=$feature" } }
+}
+
+pub fn Options.effect_speed(o: Options) -> str { o.speed.clone() ?? "normal" }
+
+@derive(std.Json, Eq, Show, Copy)
+pub struct Point { pub temp: u8, pub duty: u16 }
+
+@derive(Show, Eq)
+pub struct Action {
+    pub kind: str = ""
+    pub channel: str = ""
+    pub mode: str = ""
+    pub duty: u8 = 0
+    pub points: Vec<Point> = []
+    pub colors: Vec<Vec<u8>> = []
+    pub value: Option<str> = .None
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Reading {
+    pub key: str
+    pub value: std.json.Value
+    pub unit: str
+}
+
+pub fn reading<T: std.Json>(key: str, value: T, unit: str) -> Reading {
+    let v = std.json.decode<std.json.Value>(std.json.encode(value)) ?? .Null
+    Reading { key: key.clone(), value: move v, unit: unit.clone() }
+}
+
+pub fn load<T: std.Json + std.Clone>(state: Map<str,str>, key: str, fallback: T) -> T {
+    std.json.decode<T>(state.get(key) ?? "null") ?? fallback.clone()
+}
+
+pub fn save<T: std.Json>(mut state: Map<str,str>, key: str, value: T) {
+    state.insert(key.clone(), std.json.encode(value))
+}
+
+pub fn hwmon(path: str, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    if name.contains("/") || name == ".." { fail Error { message: "expected a single attribute name" } }
+    let raw = std.sys.Fs.read_text("$path/$name") ?? fail Error { message: "reading $path/$name" }
+    std.num.parse_i64(raw.trim()) ?? fail Error { message: "invalid reading in $path/$name" }
+}
+
+pub fn le(buf: [u8], at: u64) -> u16 fails { Error } {
+    if at >= buf.len || buf.len - at < 2 { fail Error { message: "truncated word at offset $at" } }
+    std.bytes.load_u16_le(buf, at)
+}
+
+pub fn be(buf: [u8], at: u64) -> u16 fails { Error } {
+    if at >= buf.len || buf.len - at < 2 { fail Error { message: "truncated word at offset $at" } }
+    std.bytes.load_u16_be(buf, at)
+}
+
+pub fn padded(data: [u8], n: u64) -> Vec<u8> fails { Error } {
+    if data.len > n { fail Error { message: "report exceeds $n bytes" } }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..data.len { out[i] = data[i] }
+    move out
+}
+
+pub fn percent_byte(percent: u8) -> u8 {
+    std.f64.round_ties_even(percent.to_f64() / 100.0 * 255.0).to_u8()
+}
+
+/// Retain the highest duty for a repeated temperature and never decrease duty.
+pub fn normalize(points: Vec<Point>, critical: u8) -> Vec<Point> {
+    normalize_limit(points, critical, 100)
+}
+
+pub fn normalize_limit(points: Vec<Point>, critical: u8, limit: u16) -> Vec<Point> {
+    let slots: Vec<Option<u16>> = Vec.filled(256, .None)
+    for p in points {
+        let i = p.temp.to_u64()
+        slots[i] = .Some(std.num.max(slots[i] ?? 0, p.duty))
+    }
+    slots[critical.to_u64()] = .Some(limit)
+    let result: Vec<Point> = []
+    let duty: u16 = 0
+    for i in 0..256u64 {
+        if slots[i] is .Some(v) {
+            duty = std.num.clamp(v, duty, limit)
+            result.push(Point { temp: i.to_u8(), duty })
+            if duty == limit { break }
+        }
+    }
+    move result
+}
+
+pub fn interpolate(points: Vec<Point>, temp: u8) -> u8 {
+    if points.is_empty() { return 100 }
+    let prev = points[0]
+    if temp <= prev.temp { return prev.duty.to_u8() }
+    for p in points {
+        if temp <= p.temp && p.temp > prev.temp {
+            let t = (temp - prev.temp).to_f64() / (p.temp - prev.temp).to_f64()
+            return std.f64.round_ties_even(prev.duty.to_f64() + t * (p.duty.to_f64() - prev.duty.to_f64())).to_u8()
+        }
+        prev = p
+    }
+    prev.duty.to_u8()
+}
+
+/// Signed changes in temperature and duty across adjacent curve points.
+pub fn delta(points: Vec<Point>) -> Vec<(i32,i32)> {
+    let out: Vec<(i32,i32)> = []
+    for i in 1..points.len() {
+        let a = points[i-1]
+        let b = points[i]
+        out.push((b.temp.to_i32() - a.temp.to_i32(), b.duty.to_i32() - a.duty.to_i32()))
+    }
+    move out
+}

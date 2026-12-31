@@ -1,0 +1,217 @@
+// Typed access to individual controller functions outside normal CLI actions.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn Device.reset_fusion_channels(d: Device) needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "RgbFusion2" { fail Error { message: "expected an RGB Fusion 2 controller" } }
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    reset_fusion_channels(mut io)?
+}
+
+pub fn Device.uni_fan_rpm(d: Device, index: u8) -> u16 needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "LianLiUni" { fail Error { message: "expected a Lian Li UNI controller" } }
+    uni_channel(d.product_id, index)?
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    uni_fan_rpm(d.product_id, mut io, index)?
+}
+
+pub fn Device.set_uni_mode(d: Device, index: u8, mode: UniMode) needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "LianLiUni" { fail Error { message: "expected a Lian Li UNI controller" } }
+    uni_channel(d.product_id, index)?
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    set_uni_mode(d.product_id, mut io, index, mode)?
+}
+
+pub fn Device.has_autocontrol(d: Device) -> bool { d.driver == "MpgCooler" }
+
+/// A checked MSI session for use inside Device.with_coreliquid.
+/// Opening the session sends no initialization or configuration commands.
+pub struct Coreliquid { priv io: Transport }
+
+pub fn Device.with_coreliquid<R>(d: Device, o: Options, run: (mut Coreliquid) -> R from {} fails E) -> R from {}
+    needs { Native, std.sys.Fs } fails { Error, E } {
+    check_coreliquid(d, o)?
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let session = Coreliquid { io: Transport { handle } }
+    run(mut session)?
+}
+
+/// Execute a diagnostic against recorded replies. No live connection is opened.
+pub fn Coreliquid.replay(d: Device, o: Options, replies: Vec<Vec<u8>>) -> Coreliquid fails { Error } {
+    check_coreliquid(d, o)?
+    Coreliquid { io: Transport { replies: replies.clone() } }
+}
+
+pub fn Coreliquid.writes(c: Coreliquid) -> Vec<Vec<u8>> { c.io.writes.clone() }
+
+pub fn Coreliquid.get_fan_config(mut c: Coreliquid) -> Vec<CoreliquidFanConfig> needs { Native } fails { Error } {
+    coreliquid_read_config(mut c.io, false)?
+}
+
+pub fn Coreliquid.get_fan_temp_config(mut c: Coreliquid) -> Vec<CoreliquidFanConfig> needs { Native } fails { Error } {
+    coreliquid_read_config(mut c.io, true)?
+}
+
+pub fn Coreliquid.set_fan_config(mut c: Coreliquid, records: Vec<CoreliquidFanConfig>) needs { Native } fails { Error } {
+    coreliquid_write_config(mut c.io, false, records)?
+}
+
+pub fn Coreliquid.set_fan_temp_config(mut c: Coreliquid, records: Vec<CoreliquidFanConfig>) needs { Native } fails { Error } {
+    coreliquid_write_config(mut c.io, true, records)?
+}
+
+pub fn Coreliquid.set_profiles(mut c: Coreliquid, updates: Vec<CoreliquidAssignment>) needs { Native } fails { Error } {
+    set_coreliquid_profiles(mut c.io, updates)?
+}
+
+pub fn Coreliquid.switch_to_mode(mut c: Coreliquid, preset: str) needs { Native } fails { Error } {
+    coreliquid_switch_mode(mut c.io, preset)?
+}
+
+pub fn Coreliquid.get_current_model_index(mut c: Coreliquid) -> u8 needs { Native } fails { Error } {
+    coreliquid_model_index(mut c.io)?
+}
+
+pub fn Coreliquid.get_firmware_version_aprom(mut c: Coreliquid) -> CoreliquidVersion needs { Native } fails { Error } {
+    coreliquid_firmware(mut c.io, false)?
+}
+
+pub fn Coreliquid.get_firmware_version_ldrom(mut c: Coreliquid) -> CoreliquidVersion needs { Native } fails { Error } {
+    coreliquid_firmware(mut c.io, true)?
+}
+
+pub fn Coreliquid.get_firmware_checksum_aprom(mut c: Coreliquid) -> u16 needs { Native } fails { Error } {
+    coreliquid_firmware_checksum(mut c.io, false)?
+}
+
+pub fn Coreliquid.get_firmware_checksum_ldrom(mut c: Coreliquid) -> u16 needs { Native } fails { Error } {
+    coreliquid_firmware_checksum(mut c.io, true)?
+}
+
+pub fn Coreliquid.get_all_hardware_monitor(mut c: Coreliquid) -> Vec<u8> needs { Native } fails { Error } {
+    coreliquid_monitor(mut c.io)?
+}
+
+pub fn Coreliquid.control(mut c: Coreliquid, command: CoreliquidControl) needs { Native } fails { Error } {
+    c.io.clear()?
+    c.io.write(command.report())?
+}
+
+pub fn Coreliquid.get_led_global(mut c: Coreliquid) -> bool needs { Native } fails { Error } {
+    coreliquid_led_global(mut c.io)?
+}
+
+pub fn Coreliquid.get_led_pe0(mut c: Coreliquid) -> bool needs { Native } fails { Error } {
+    coreliquid_led_pe0(mut c.io)?
+}
+
+pub fn Coreliquid.get_all_board(mut c: Coreliquid) -> CoreliquidBoard needs { Native } fails { Error } {
+    CoreliquidBoard.read(mut c.io, false)?
+}
+
+pub fn Coreliquid.get_current_led_setting(mut c: Coreliquid) -> CoreliquidBoard needs { Native } fails { Error } {
+    CoreliquidBoard.read(mut c.io, true)?
+}
+
+pub fn Coreliquid.set_send_led_setting(mut c: Coreliquid, board: CoreliquidBoard, persist: bool) needs { Native } fails { Error } {
+    board.apply(mut c.io, persist)?
+}
+
+pub fn Coreliquid.set_leds(mut c: Coreliquid, area: CoreliquidLeds, colors: Vec<Vec<u8>>) needs { Native } fails { Error } {
+    set_coreliquid_leds(mut c.io, area, colors)?
+}
+
+pub fn Coreliquid.set_per_led_720byte(mut c: Coreliquid, frame: CoreliquidFrame) needs { Native } fails { Error } {
+    frame.send(mut c.io)?
+}
+
+pub fn Coreliquid.set_clear_per_led(mut c: Coreliquid, area: CoreliquidLeds) needs { Native } fails { Error } {
+    CoreliquidFrame.new(area).send(mut c.io)?
+}
+
+pub fn Coreliquid.get_oled_firmware_version(mut c: Coreliquid) -> u8 needs { Native } fails { Error } {
+    coreliquid_display_version(mut c.io)?
+}
+
+pub fn Coreliquid.get_oled_gif_checksum(mut c: Coreliquid) -> u16 needs { Native } fails { Error } {
+    coreliquid_display_checksum(mut c.io, .Gif)?
+}
+
+pub fn Coreliquid.get_oled_banner_checksum(mut c: Coreliquid) -> u16 needs { Native } fails { Error } {
+    coreliquid_display_checksum(mut c.io, .Banner)?
+}
+
+pub fn Coreliquid.get_oled_m481checksum(mut c: Coreliquid) -> u16 needs { Native } fails { Error } {
+    coreliquid_display_checksum(mut c.io, .M481)?
+}
+
+pub fn Coreliquid.set_oled_cpu_message(mut c: Coreliquid, message: str) needs { Native } fails { Error } {
+    coreliquid_cpu_message(mut c.io, message)?
+}
+
+pub fn Coreliquid.set_oled_user_message(mut c: Coreliquid, message: str) needs { Native } fails { Error } {
+    coreliquid_user_message(mut c.io, message)?
+}
+
+pub fn Coreliquid.set_oled_show_gameboot(mut c: Coreliquid, selection: u8, message: str) needs { Native } fails { Error } {
+    coreliquid_gameboot(mut c.io, selection, message)?
+}
+
+pub fn Coreliquid.set_oled_show_hardware_monitor(mut c: Coreliquid, keys: Vec<str>, smart: bool) needs { Native } fails { Error } {
+    coreliquid_show_sensors(mut c.io, keys, smart)?
+}
+
+pub fn Coreliquid.set_oled_show_profile(mut c: Coreliquid, kind: u8, slot: u8) needs { Native } fails { Error } {
+    msi_send(mut c.io, 0x70, [0, slot])?
+    msi_send(mut c.io, 0x70, [std.num.min(kind, 1), slot])?
+}
+
+pub fn Coreliquid.set_oled_show_banner(mut c: Coreliquid, kind: u8, slot: u8) needs { Native } fails { Error } {
+    msi_send(mut c.io, 0x79, [kind, slot])?
+}
+
+pub fn Coreliquid.set_oled_show_disable(mut c: Coreliquid) needs { Native } fails { Error } {
+    msi_send(mut c.io, 0x7f, [])?
+}
+
+pub fn Coreliquid.set_oled_upload_gif(mut c: Coreliquid, slot: u8, path: str)
+    needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    msi_upload_file(mut c.io, false, slot, path)?
+}
+
+pub fn Coreliquid.set_oled_upload_banner(mut c: Coreliquid, slot: u8, bitmap: Vec<u8>) needs { Native } fails { Error } {
+    coreliquid_upload(mut c.io, true, slot, bitmap)?
+}
+
+pub fn Coreliquid.set_oled_clock(mut c: Coreliquid, date: str, time: str) needs { Native } fails { Error } {
+    coreliquid_set_time(mut c.io, date, time)?
+}
+
+pub fn Coreliquid.set_oled_show_clock(mut c: Coreliquid, style: u8) needs { Native } fails { Error } {
+    msi_send(mut c.io, 0x7a, [std.num.min(style, 2)])?
+}
+
+pub fn Coreliquid.set_oled_brightness_and_direction(mut c: Coreliquid, brightness: u8, direction: u8) needs { Native } fails { Error } {
+    coreliquid_brightness(mut c.io, brightness, direction)?
+}
+
+pub fn Coreliquid.set_oled_show_cpu_status(mut c: Coreliquid, frequency: u16, temp: u16) needs { Native } fails { Error } {
+    coreliquid_cpu_status(mut c.io, frequency, temp)?
+}
+
+pub fn Coreliquid.set_oled_gpu_status(mut c: Coreliquid, frequency: u16, usage: u16) needs { Native } fails { Error } {
+    coreliquid_gpu_status(mut c.io, frequency, usage)?
+}
+
+pub fn Coreliquid.set_hardware_status(mut c: Coreliquid, temp: u16, cpu_freq: u16, gpu_freq: u16, gpu_usage: u16)
+    needs { Native } fails { Error } {
+    coreliquid_cpu_status(mut c.io, cpu_freq, temp)?
+    coreliquid_gpu_status(mut c.io, gpu_freq, gpu_usage)?
+}

@@ -1,0 +1,8 @@
+/target/
+/.upstream/
+/.planning/
+.blood/
+/blood/vendor/
+/liquidctl
+/liquidctl.exe
+__pycache__/

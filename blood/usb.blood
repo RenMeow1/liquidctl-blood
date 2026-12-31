@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn accepts(driver: str, info: UsbInfo) -> bool {
+    match driver {
+        "CommanderCore" => info.interface == 0,
+        "RgbFusion2" => info.page != 0xff89 || info.usage != 0x10,
+        "MpgCooler" => info.page != 1 || info.usage == 0,
+        _ => true
+    }
+}
+
+pub fn hwmon_path(address: str) -> Option<str> needs { std.sys.Fs } {
+    if !address.starts_with("/dev/hidraw") { return .None }
+    let node = std.num.parse_u64(address[11..address.len()]) ?? return .None
+    let dir = "/sys/class/hidraw/hidraw$node/device/hwmon"
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    if entries.len() == 1 && entries[0].kind == .Dir { return .Some("$dir/${entries[0].name}") }
+    .None
+}
+
+priv fn usb_field(h: u64, field: u8) -> Option<Vec<u8>> needs { Native } {
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    let n = Native.field(h, field, mut b)
+    if n < 0 { return .None }
+    b.truncate(n.to_u64())
+    .Some(move b)
+}
+
+priv fn field_text(h: u64, field: u8) -> Option<str> needs { Native } {
+    let b = usb_field(h, field) ?? return .None
+    .Some(std.text.from_utf8(b) ?? return .None)
+}
+
+priv fn next_device(h: u64, bulk: bool, legacy: bool) -> Option<Device> needs { Native, std.sys.Fs } {
+    let info = UsbInfo {}
+    while Native.next(h, mut info) > 0 {
+        let d = model(info.vendor, info.product, legacy) ?? continue
+        if d.is_bulk() != bulk || !accepts(d.driver, info) { continue }
+        d.release_number = .Some(info.release)
+        d.serial_number = field_text(h, 1)
+        if bulk {
+            d.bus = "usb${info.bus}"
+            d.address = "${info.address}"
+            d.port = usb_field(h, 2)
+        } else {
+            d.bus = "hid"
+            d.address = field_text(h, 0) ?? continue
+            d.hwmon = hwmon_path(d.address)
+        }
+        return .Some(move d)
+    }
+    .None
+}
+
+pub fn usb_discover(o: Options) -> Vec<Device> needs { Native, std.sys.Fs } fails { Error } {
+    let devices: Vec<Device> = []
+    let paths: Set<str> = Set.new()
+    for bulk in [false, true] {
+        let h = Native.scan(bulk)
+        if h == 0 { fail Error { message: "USB enumeration failed" } }
+        if bulk && std.os.target() is .MacOs { devices.sort_by { a, b => std.text.cmp(a.address, b.address) } }
+        defer Native.close(h)
+        while next_device(h, bulk, o.legacy_690lc) is .Some(d) {
+            if bulk || paths.insert(d.address.clone()) { devices.push(move d) }
+        }
+    }
+    move devices
+}
+
+/// Only open a controller that still has the discovered identity.
+priv fn connect(d: Device) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    let h = Native.scan(d.is_bulk())
+    if h == 0 { fail Error { message: "USB enumeration failed" } }
+    errdefer Native.close(h)
+    while next_device(h, d.is_bulk(), d.driver == "Legacy690Lc") is .Some(current) {
+        if current == d {
+            if d.is_bulk() || d.driver == "KrakenZ3" {
+                Native.endpoint(h, if d.driver == "HydroPro" { 1 } else { 2 })
+            }
+            return h
+        }
+    }
+    fail Error { message: "device changed, rediscover devices" }
+}

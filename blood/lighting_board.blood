@@ -1,0 +1,338 @@
+// Copyright (C) 2021 Andrew Udvare, Aapo Kössi and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn msi_effects() -> Vec<str> {
+    [
+        "disable", "steady", "breathing", "flashing", "double flashing", "lightning",
+        "msi marquee", "meteor", "water drop", "msi rainbow", "pop", "rap", "jazz",
+        "play", "movie", "color ring", "planetary", "double meteor", "energy", "blink",
+        "clock", "color pulse", "color shift", "color wave", "marquee", "rainbow",
+        "rainbow wave", "visor", "jrainbow", "rainbow flashing", "rainbow double flashing",
+        "random", "fan control", "disable2", "color ring flashing", "color ring double flashing",
+        "stack", "corsair ique", "fire", "lava", "end"
+    ]
+}
+
+@derive(Copy, Eq)
+pub enum LedArea {
+    Jrgb1, Jrgb2, Jpipe1, Jpipe2, Jrainbow1, Jrainbow2, Jcorsair, JcorsairOuterLl120,
+    Onboard0, Onboard1, Onboard2, Onboard3, Onboard4, Onboard5, Onboard6, Onboard7,
+    Onboard8, Onboard9, Onboard10
+}
+
+/// Start of each zone. The second JRGB header shares onboard LED 10's block.
+pub fn LedArea.offset(area: LedArea) -> u64 {
+    match area {
+        .Jrgb1 => 1, .Jpipe1 => 11, .Jpipe2 => 21, .Jrainbow1 => 31, .Jrainbow2 => 42,
+        .Jcorsair => 53, .JcorsairOuterLl120 => 64, .Onboard0 => 74, .Onboard1 => 84,
+        .Onboard2 => 94, .Onboard3 => 104, .Onboard4 => 114, .Onboard5 => 124,
+        .Onboard6 => 134, .Onboard7 => 144, .Onboard8 => 154, .Onboard9 => 164,
+        .Onboard10 | .Jrgb2 => 174
+    }
+}
+
+@derive(Copy, Eq)
+pub struct CoreliquidDeviceSettings {
+    pub fan: bool
+    pub fan_type: u8
+    pub corsair_device_quantity: u8
+    pub ll120_outer_individual: bool
+    pub led_num_jrainbow1: u8
+    pub led_num_jrainbow2: u8
+    pub led_num_jcorsair: u8
+}
+
+@derive(Copy, Eq)
+pub struct BoardSyncSettings {
+    pub onboard_sync: bool = false
+    pub combine_jrgb: bool = false
+    pub combine_jpipe1: bool = false
+    pub combine_jpipe2: bool = false
+    pub combine_jrainbow1: bool = false
+    pub combine_jrainbow2: bool = false
+    pub combine_jcorsair: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct CoreliquidStyle {
+    pub lighting_mode: u8
+    pub speed: u8 = 1
+    pub brightness: u8 = 10
+    pub user_defined: bool = true
+}
+
+pub fn CoreliquidStyle.effect_name(style: CoreliquidStyle) -> Option<str> {
+    msi_effects().get_cloned(style.lighting_mode.to_u64())
+}
+
+/// Editing a snapshot performs no I/O. Commit explicitly with apply.
+@derive(Eq)
+pub struct CoreliquidBoard { priv report: Vec<u8> }
+
+pub fn CoreliquidBoard.new() -> CoreliquidBoard {
+    let p: Vec<u8> = Vec.filled(185, 0)
+    p[0] = 0x52
+    let starts: Vec<u64> = [1, 11, 21, 31, 42, 53, 64]
+    for j in 0..11u64 { starts.push(74 + j * 10) }
+    for i in starts {
+        let mode: u8 = if i == 74 { 26 } else if i >= 84 { 32 } else { 1 }
+        p.copy_from_slice(i, [mode, 255, 0, 0, 40, 0, 255, 0, 128, 0], 0, 10)
+    }
+    p[41] = 20
+    p[52] = 20
+    p.copy_from_slice(61, [130, 76, 10], 0, 3)
+    p[78] = 168
+    p[82] = 191
+    CoreliquidBoard { report: move p }
+}
+
+pub fn CoreliquidBoard.from_report(report: Vec<u8>) -> CoreliquidBoard fails { Error } {
+    if report.len() != 185 || report[0] != 0x52 { fail Error { message: "invalid Coreliquid settings report" } }
+    CoreliquidBoard { report: report.clone() }
+}
+
+pub fn CoreliquidBoard.as_report(b: CoreliquidBoard) -> Vec<u8> { b.report.clone() }
+
+/// With adjusted=true subtract one encoded Corsair device, as liquidctl does.
+pub fn CoreliquidBoard.read(mut io: Transport, adjusted: bool) -> CoreliquidBoard needs { Native } fails { Error } {
+    let b = CoreliquidBoard.from_report(io.feature(0x52, 185)?)?
+    if adjusted {
+        let raw = b.report[62]
+        b.report[62] = if raw < 4 { 0 } else { raw - 4 }
+    }
+    move b
+}
+
+pub fn CoreliquidBoard.apply(b: CoreliquidBoard, mut io: Transport, persist: bool) needs { Native } fails { Error } {
+    // Firmware limits are applied to the outgoing packet only.
+    let p = b.report.clone()
+    if p[41] > 200 { p[41] = 100 }
+    if p[52] > 240 { p[52] = 100 }
+    if ((p[62] >> 2) + 1).to_u16() * p[63].to_u16() > 240 {
+        p[62] = (p[62] & 3) | 20
+        p[63] = 12
+    }
+    p[184] = if persist { 1 } else { 0 }
+    io.send_feature(p)?
+}
+
+priv fn msi_bit(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+pub fn CoreliquidBoard.device_settings(b: CoreliquidBoard) -> CoreliquidDeviceSettings {
+    CoreliquidDeviceSettings {
+        fan: (b.report[61] & 1) != 0
+        fan_type: (b.report[61] >> 1) & 7
+        corsair_device_quantity: b.report[62] >> 2
+        ll120_outer_individual: (b.report[72] & 1) != 0
+        led_num_jrainbow1: b.report[41]
+        led_num_jrainbow2: b.report[52]
+        led_num_jcorsair: b.report[63]
+    }
+}
+
+pub fn CoreliquidBoard.set_device_setting(mut b: CoreliquidBoard, s: CoreliquidDeviceSettings) {
+    b.report[61] = (b.report[61] & 0xf0) | (std.num.min(s.fan_type, 7) << 1) | msi_bit(s.fan)
+    b.report[62] = (b.report[62] & 3) | (std.num.min(s.corsair_device_quantity, 63) << 2)
+    b.report[72] = (b.report[72] & 0xfe) | msi_bit(s.ll120_outer_individual)
+    b.report[41] = s.led_num_jrainbow1
+    b.report[52] = s.led_num_jrainbow2
+    b.report[63] = s.led_num_jcorsair
+}
+
+pub fn CoreliquidBoard.sync_settings(b: CoreliquidBoard) -> BoardSyncSettings {
+    let flags = b.report[82]
+    BoardSyncSettings {
+        onboard_sync: (flags & 1) != 0
+        combine_jrgb: (b.report[78] & 0x80) != 0
+        combine_jpipe1: (flags & 16) != 0
+        combine_jpipe2: (flags & 32) != 0
+        combine_jrainbow1: (flags & 2) != 0
+        combine_jrainbow2: (flags & 4) != 0
+        combine_jcorsair: (flags & 8) != 0
+    }
+}
+
+pub fn CoreliquidBoard.set_sync_setting(mut b: CoreliquidBoard, s: BoardSyncSettings) {
+    let flags: Vec<bool> = [s.onboard_sync, s.combine_jrainbow1, s.combine_jrainbow2, s.combine_jcorsair, s.combine_jpipe1, s.combine_jpipe2]
+    let packed: u8 = 0
+    for i in 0..flags.len() { packed |= msi_bit(flags[i]) << i.to_u8() }
+    b.report[82] = (b.report[82] & 0xc0) | packed
+    b.report[78] = (b.report[78] & 0x7f) | (msi_bit(s.combine_jrgb) << 7)
+}
+
+pub fn CoreliquidBoard.style(b: CoreliquidBoard, area: LedArea) -> CoreliquidStyle {
+    let i = area.offset()
+    let packed = b.report[i + 4]
+    CoreliquidStyle {
+        lighting_mode: b.report[i]
+        speed: packed & 3
+        brightness: (packed >> 2) & 31
+        user_defined: (b.report[i + 8] & 0x80) != 0
+    }
+}
+
+/// Preserve the sync, device type and direction bits shared with style fields.
+pub fn CoreliquidBoard.set_style(mut b: CoreliquidBoard, area: LedArea, style: CoreliquidStyle) {
+    let i = area.offset()
+    b.report[i] = std.num.min(style.lighting_mode, 40)
+    b.report[i + 4] = (b.report[i + 4] & 0x80) | (std.num.min(style.brightness, 10) << 2) | std.num.min(style.speed, 2)
+    b.report[i + 8] = (b.report[i + 8] & 0x7f) | (msi_bit(style.user_defined) << 7)
+}
+
+pub fn CoreliquidBoard.colors(b: CoreliquidBoard, area: LedArea) -> Vec<Vec<u8>> {
+    let i = area.offset()
+    [b.report.slice(i + 1, i + 4), b.report.slice(i + 5, i + 8)]
+}
+
+pub fn CoreliquidBoard.set_colors(mut b: CoreliquidBoard, area: LedArea, first: Vec<u8>, second: Vec<u8>) fails { Error } {
+    if first.len() != 3 || second.len() != 3 { fail Error { message: "expected RGB triples" } }
+    let i = area.offset()
+    b.report.copy_from_slice(i + 1, first, 0, 3)
+    b.report.copy_from_slice(i + 5, second, 0, 3)
+}
+
+pub fn CoreliquidBoard.set_cycle_by_area(mut b: CoreliquidBoard, area: LedArea, value: u8) fails { Error } {
+    let i: u64 = match area {
+        .Jrainbow1 => 41, .Jrainbow2 => 52, .Jcorsair => 63, .Jpipe1 => 20, .Jpipe2 => 30,
+        _ => fail Error { message: "this LED area has no cycle count" }
+    }
+    b.report[i] = value
+}
+
+pub fn CoreliquidBoard.set_cycle_number(mut b: CoreliquidBoard, strip: u8, value: u8) fails { Error } {
+    let areas: Vec<LedArea> = [.Jrainbow1, .Jrainbow2, .Jcorsair, .Jpipe1, .Jpipe2]
+    if strip > 4 { fail Error { message: "invalid strip number" } }
+    b.set_cycle_by_area(areas[strip.to_u64()], value)?
+}
+
+/// These offsets can overlap device configuration on boards other than B931.
+pub fn CoreliquidBoard.set_direction_b931_only(mut b: CoreliquidBoard, sync: bool, directions: Vec<bool>) fails { Error } {
+    if directions.len() != 5 { fail Error { message: "expected five direction flags" } }
+    let offsets: Vec<u64> = [39, 61, 50, 19, 29]
+    b.report[83] = (b.report[83] & 0xfe) | msi_bit(sync)
+    for j in 0..5u64 {
+        let i = offsets[j]
+        b.report[i] = (b.report[i] & 0xfe) | msi_bit(directions[j])
+    }
+}
+
+pub fn CoreliquidBoard.set_all(mut b: CoreliquidBoard, mode: str, rgb: Vec<u8>) fails { Error } {
+    let effect = lighting_index(msi_effects(), mode)?.to_u8()
+    let color: Vec<u8> = if effect == 0 || effect == 26 { [0, 0, 0] } else { rgb.clone() }
+    b.set_colors(.Onboard0, color, color)?
+    b.set_sync_setting(BoardSyncSettings {
+        onboard_sync: true, combine_jrgb: true, combine_jpipe1: true, combine_jpipe2: true,
+        combine_jrainbow1: true, combine_jrainbow2: true, combine_jcorsair: true
+    })
+    b.set_style(.Onboard0, CoreliquidStyle { lighting_mode: effect })
+}
+
+priv fn msi_color(mut io: Transport, mode: str, colors: Vec<Vec<u8>>, o: Options) needs { Native } fails { Error } {
+    let style = CoreliquidStyle {
+        lighting_mode: lighting_index(msi_effects(), mode)?.to_u8()
+        speed: msi_u8(o.speed ?? "1")?
+        brightness: o.brightness ?? 10
+        user_defined: !colors.is_empty()
+    }
+    let b = CoreliquidBoard.read(mut io, false)?
+    if !colors.is_empty() { b.set_colors(.Jrainbow1, colors[0], colors.get_cloned(1) ?? [0, 0, 0])? }
+    b.set_style(.Jrainbow1, style)
+    b.apply(mut io, true)?
+}
+
+@derive(Copy, Eq)
+pub enum CoreliquidLeds { Rainbow1, Rainbow2, Corsair, Onboard }
+
+pub fn CoreliquidLeds.capacity(area: CoreliquidLeds) -> u64 {
+    if area == .Rainbow1 { 200 } else { 240 }
+}
+
+/// Switch one area to volatile per-pixel control. The 0x52 report must
+/// reach the device before its corresponding 0x53 frame.
+pub fn CoreliquidBoard.set_per_led_mode(mut b: CoreliquidBoard, area: CoreliquidLeds) {
+    let led: LedArea = match area {
+        .Rainbow1 => { b.report[41] = 200; .Jrainbow1 },
+        .Rainbow2 => { b.report[52] = 240; .Jrainbow2 },
+        .Corsair => {
+            let s = b.device_settings()
+            if s.fan && s.fan_type == 0 {
+                s.corsair_device_quantity = 5
+            } else {
+                s.fan = false
+                s.fan_type = 1
+                s.corsair_device_quantity = 0
+                s.led_num_jcorsair = 240
+            }
+            s.ll120_outer_individual = false
+            b.set_device_setting(s)
+            .Jcorsair
+        },
+        .Onboard => .Onboard0
+    }
+    b.set_style(led, CoreliquidStyle { lighting_mode: 37 })
+    let sync = b.sync_settings()
+    sync.onboard_sync = true
+    sync.combine_jrgb = true
+    sync.combine_jpipe1 = true
+    sync.combine_jpipe2 = true
+    b.set_sync_setting(sync)
+}
+
+@derive(Eq)
+pub struct CoreliquidFrame {
+    priv area: CoreliquidLeds
+    priv pixels: Vec<u8>
+}
+
+pub fn CoreliquidFrame.new(area: CoreliquidLeds) -> CoreliquidFrame {
+    CoreliquidFrame { area, pixels: Vec.filled(720, 0) }
+}
+
+pub fn CoreliquidFrame.from_rgb(area: CoreliquidLeds, rgb: [u8]) -> CoreliquidFrame {
+    let frame = CoreliquidFrame.new(area)
+    if rgb.len >= 3 { frame.pixels.copy_from_slice(0, rgb, 0, std.num.min(720, rgb.len)) }
+    move frame
+}
+
+pub fn CoreliquidFrame.rgb_bytes(frame: CoreliquidFrame) -> Vec<u8> { frame.pixels.clone() }
+
+pub fn CoreliquidFrame.clear(mut frame: CoreliquidFrame) { frame.pixels = Vec.filled(720, 0) }
+
+pub struct CoreliquidPixel { pub index: u64, pub color: Vec<u8> }
+
+/// Validate the full update before changing any pixel. Duplicate indices
+/// resolve to the last supplied color.
+pub fn CoreliquidFrame.set_per_led_index(mut frame: CoreliquidFrame, updates: Vec<CoreliquidPixel>) fails { Error } {
+    for update in updates {
+        if update.index >= frame.area.capacity() || update.color.len() != 3 {
+            fail Error { message: "invalid Coreliquid LED index or color" }
+        }
+    }
+    for update in updates { frame.pixels.copy_from_slice(3 * update.index, update.color, 0, 3) }
+}
+
+pub fn CoreliquidFrame.report(frame: CoreliquidFrame) -> Vec<u8> {
+    let kind: u8 = match frame.area { .Rainbow1 | .Rainbow2 => 4, .Corsair => 5, .Onboard => 6 }
+    let p: Vec<u8> = [0x53, 0x37, kind, msi_bit(frame.area == .Rainbow2)]
+    p.append_copy(frame.pixels)
+    p.push(0)
+    move p
+}
+
+pub fn CoreliquidFrame.send(frame: CoreliquidFrame, mut io: Transport) needs { Native } fails { Error } {
+    io.send_feature(frame.report())?
+}
+
+pub fn set_coreliquid_leds(mut io: Transport, area: CoreliquidLeds, colors: Vec<Vec<u8>>) needs { Native } fails { Error } {
+    if colors.len() > area.capacity() { fail Error { message: "this area accepts up to ${area.capacity()} LEDs" } }
+    let frame = CoreliquidFrame.new(area)
+    for i in 0..colors.len() {
+        if colors[i].len() != 3 { fail Error { message: "expected RGB triples" } }
+        frame.pixels.copy_from_slice(3 * i, colors[i], 0, 3)
+    }
+    let board = CoreliquidBoard.read(mut io, false)?
+    board.set_per_led_mode(area)
+    board.apply(mut io, false)?
+    frame.send(mut io)?
+}

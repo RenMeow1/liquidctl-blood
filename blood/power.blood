@@ -1,0 +1,65 @@
+// PSU and Aquacomputer drivers, from liquidctl by Jonas Malaco,
+// Aleksa Savic and contributors. SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn power_run(d: Device, mut io: Transport, a: Action, o: Options, mut _state: Map<str, str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    let path: Option<str> = if o.direct_access { .None } else { d.hwmon.clone() }
+    match d.driver {
+        "Aquacomputer" => aqua_run(d.product_id, mut io, a, path)?
+        "CorsairHidPsu" => psu_run(d.product_id, mut io, a, path, o.single_12v_ocp)?
+        "NzxtEPsu" => e_series_run(mut io, a)?
+        _ => fail Error { message: "unknown power driver ${d.driver}" }
+    }
+}
+
+priv fn power_check_direct(d: Device, o: Options) fails { Error } {
+    if d.hwmon.is_some() && !o.direct_access {
+        fail Error { message: "diagnostics require direct access while a kernel driver is bound" }
+    }
+}
+
+/// Read a PMBus register over the selected HID bridge. Pages are zero-based.
+/// A global register uses .None. A Corsair page read also restores page zero.
+pub fn read_pmbus(d: Device, mut io: Transport, o: Options, cmd: PmbusCommand,
+    page: Option<u8>, size: u64) -> Vec<u8> needs { Native } fails { Error } {
+    power_check_direct(d, o)?
+    if cmd is .ClearFaults | .PagePlusWrite | .PagePlusRead {
+        fail Error { message: "expected a readable register" }
+    }
+    match d.driver {
+        "CorsairHidPsu" => {
+            if size == 0 || size > 62 { fail Error { message: "expected 1 to 62 reply bytes" } }
+            io.clear()?
+            if page is .Some(p) {
+                if p >= 3 { fail Error { message: "invalid Corsair PSU page" } }
+                psu_write(mut io, .Page, p)?
+                let data = try psu_read(mut io, cmd, size)
+                let reset = try psu_write(mut io, .Page, 0)
+                let bytes = data?
+                reset?
+                return move bytes
+            }
+            psu_read(mut io, cmd, size)?
+        }
+        "NzxtEPsu" => {
+            io.clear()?
+            e_series_read(mut io, cmd, page, size)?
+        }
+        _ => fail Error { message: "expected a PMBus PSU" }
+    }
+}
+
+// Both bridges use 64 bytes plus the HIDAPI report number (zero).
+priv fn power_send(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    if data.len() > 64 { fail Error { message: "oversized PSU message" } }
+    let report: Vec<u8> = Vec.filled(65, 0)
+    report.copy_from_slice(1, data, 0, data.len())
+    io.write(report)?
+}
+
+priv fn power_rail(mut rows: Vec<Reading>, name: str, voltage: f64, current: f64, watts: f64) {
+    rows.push(reading("$name output voltage", voltage, "V"))
+    rows.push(reading("$name output current", current, "A"))
+    rows.push(reading("$name output power", watts, "W"))
+}

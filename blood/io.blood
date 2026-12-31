@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@repr(C)
+@derive(Copy)
+pub struct UsbInfo {
+    pub interface: i32 = 0
+    pub vendor: u16 = 0
+    pub product: u16 = 0
+    pub release: u16 = 0
+    pub page: u16 = 0
+    pub usage: u16 = 0
+    pub bus: u8 = 0
+    pub address: u8 = 0
+}
+
+pub extern service Native {
+    fn scan(bulk: bool) -> u64 = "lr_scan"
+    fn close(h: u64) = "lr_close"
+    fn next(h: u64, mut info: UsbInfo) -> i32 = "lr_next"
+    fn field(h: u64, field: u8, mut out: [u8]) -> i32 = "lr_field"
+    fn endpoint(h: u64, ep: u8) = "lr_endpoint"
+    fn tty() -> i32 = "lr_tty"
+    fn sleep(ms: u64) = "lr_sleep"
+    fn warn(text: [u8]) = "lr_warn"
+    fn receive(handle: u64, kind: u8, mut data: [u8]) -> i32 = "lr_receive"
+    fn send(handle: u64, kind: u8, data: [u8]) -> i32 = "lr_send"
+    fn control(handle: u64, kind: u8, request: u8, value: u16) -> i32 = "lr_control"
+}
+
+pub fn warn(text: str) needs { Native } { Native.warn(text) }
+
+pub fn sleep_ms(ms: u64) needs { Native } { Native.sleep(ms) }
+
+/// A zero handle selects replay. The queue and write log are available for tests.
+pub struct Transport {
+    priv handle: u64 = 0
+    pub replies: Vec<Vec<u8>> = []
+    pub writes: Vec<Vec<u8>> = []
+    pub controls: Vec<Vec<u16>> = []
+    priv cursor: u64 = 0
+}
+
+priv fn transfer_result(n: i32) fails { Error } {
+    if n < 0 { fail Error { message: "device transfer failed ($n), check permissions or reconnect" } }
+}
+
+priv fn Transport.receive(mut io: Transport, kind: u8, id: u8, n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    if n == 0 || n > 65535 { fail Error { message: "invalid USB read length" } }
+    if io.handle == 0 {
+        let b = io.replies.get_cloned(io.cursor) ?? fail Error { message: "no simulated reply" }
+        io.cursor += 1
+        return move b
+    }
+    let data: Vec<u8> = Vec.filled(n, 0)
+    data[0] = id
+    let count = Native.receive(io.handle, kind, mut data)
+    transfer_result(count)?
+    if count == 0 { fail Error { message: "timed out waiting for device" } }
+    data.truncate(count.to_u64())
+    move data
+}
+
+pub fn Transport.read(mut io: Transport, n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    io.receive(0, 0, n)?
+}
+
+pub fn Transport.read_min(mut io: Transport, n: u64, minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    let b = io.read(n)?
+    if b.len() < minimum { fail Error { message: "short report: expected at least $minimum bytes, got ${b.len()}" } }
+    move b
+}
+
+pub fn Transport.feature(mut io: Transport, id: u8, n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    io.receive(1, id, n)?
+}
+
+pub fn Transport.input(mut io: Transport, id: u8, n: u64) -> Vec<u8> needs { Native } fails { Error } {
+    io.receive(2, id, n)?
+}
+
+pub fn Transport.clear(mut io: Transport) needs { Native } fails { Error } {
+    if io.handle == 0 { return }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    for _ in 0..128u64 {
+        let n = Native.receive(io.handle, 3, mut buf)
+        transfer_result(n)?
+        if n == 0 { return }
+    }
+    fail Error { message: "unable to drain pending reports" }
+}
+
+priv fn Transport.send(mut io: Transport, kind: u8, data: [u8]) needs { Native } fails { Error } {
+    if data.len == 0 { fail Error { message: "empty USB write" } }
+    if io.handle == 0 { io.writes.push(data.to_vec()); return }
+    let n = Native.send(io.handle, kind, data)
+    transfer_result(n)?
+    if n.to_u64() < data.len { fail Error { message: "short USB write" } }
+}
+
+pub fn Transport.write(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    io.send(0, data)?
+}
+
+pub fn Transport.send_feature(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    io.send(1, data)?
+}
+
+pub fn Transport.bulk(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    io.send(2, data)?
+}
+
+pub fn Transport.prepare_bulk(mut io: Transport) needs { Native } fails { Error } {
+    if io.handle != 0 { transfer_result(Native.send(io.handle, 3, []))? }
+}
+
+pub fn Transport.control(mut io: Transport, kind: u8, request: u8, value: u16) needs { Native } fails { Error } {
+    if io.handle == 0 { io.controls.push([kind.to_u16(), request.to_u16(), value]); return }
+    if io.handle != 0 { transfer_result(Native.control(io.handle, kind, request, value))? }
+}

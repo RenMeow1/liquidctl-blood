@@ -1,0 +1,469 @@
+// Report captures and expected values from liquidctl's Kraken, Smart Device,
+// NZXT H1 V2 and Control Hub tests.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn nz_execute(pid: u16, mut io: Transport, a: Action) -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    let state: Map<str, str> = Map.new()
+    let d = Device { vendor_id: 0x1e71, product_id: pid, driver: if pid == 0x170e { "Kraken2" } else { "" } }
+    nzxt_run(d, mut io, a, Options {}, mut state)?
+}
+
+test "Kraken X and M firmware and shared thermal grid" {
+    provide { Native, std.sys.Host } {
+        let m = std.enc.hex_decode_vec("001e0905db0a8e0000000006000002")?
+        let io = Transport { replies: Vec.filled(3, move m) }
+        let rows = nz_execute(0x170e, mut io, Action { kind: "status" })?
+        assert rows == [
+            reading("Liquid temperature", 30.9f64, "°C"),
+            reading("Fan speed", 1499u16, "rpm"),
+            reading("Pump speed", 2702u16, "rpm")
+        ]
+        let init = Action { kind: "initialize" }
+        let result = nz_execute(0x1715, mut io, init)?
+        assert result[0] == reading("Firmware version", "6.2", "")
+        assert (try nz_execute(0x1715, mut io, Action { kind: "fixed", channel: "pump", duty: 40 })).is_err()
+        assert io.writes.is_empty()
+        let _ = nz_execute(0x170e, mut io, init)?
+        assert io.writes.len() == 72
+        assert io.writes[0] == padded([2, 0x4d, 0x80, 20, 25], 65)?
+        assert io.writes[71] == padded([2, 0x4d, 0xe3, 60, 100], 65)?
+    }
+}
+
+test "Old Kraken firmware allows instantaneous speed only" {
+    provide { Native, std.sys.Host } {
+        let m = std.enc.hex_decode_vec("001e0905db0a8e0000000002000108")?
+        let info = Kraken2Info.parse(0x170e, m)?
+        assert info.supports_cooling && !info.supports_cooling_profiles
+        assert info.firmware_version == [2, 0, 1, 8]
+        assert info.display_version() == "2.1.8"
+        let io = Transport { replies: Vec.filled(2, move m) }
+        let _ = nz_execute(0x170e, mut io, Action { kind: "fixed", channel: "pump", duty: 84 })?
+        assert io.writes[0].slice(0, 5) == [2, 0x4d, 0x40, 0, 84]
+        let a = Action { kind: "profile", channel: "fan", points: [Point { temp: 20, duty: 42 }] }
+        assert (try nz_execute(0x170e, mut io, a)).is_err()
+        assert io.writes.len() == 1
+        let d = Device { driver: "Kraken2", product_id: 0x170e }
+        assert (try kraken2_instantaneous_speed(d, mut io, "fan2", 10)).is_err()
+        assert (try kraken2_instantaneous_speed(d, mut io, "pump", 101)).is_err()
+        assert io.writes.len() == 1
+    }
+}
+
+test "Kraken X3 and Z3 captured status and pump minimum" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [
+            std.enc.hex_decode_vec("7502200036000B51535834353320012101A80635350000000000000000000000")?,
+            std.enc.hex_decode_vec("75012E0018001051393434363731011803690314140102000000000000000000")?
+        ] }
+        let rows = nz_execute(0x2007, mut io, Action { kind: "status" })?
+        assert rows == [
+            reading("Liquid temperature", 33.1f64, "°C"),
+            reading("Pump speed", 1704u16, "rpm"),
+            reading("Pump duty", 53u8, "%")
+        ]
+        let a = Action { kind: "profile", channel: "pump", points: [
+            Point { temp: 20, duty: 30 }, Point { temp: 30, duty: 50 },
+            Point { temp: 34, duty: 80 }, Point { temp: 40, duty: 90 },
+            Point { temp: 50, duty: 100 }
+        ] }
+        let _ = nz_execute(0x2007, mut io, a)?
+        assert io.writes[0].slice(0, 44) == [
+            0x72, 1, 0, 0, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 58, 65, 72, 80,
+            82, 83, 85, 87, 88, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 100, 100,
+            100, 100, 100, 100, 100, 100, 100
+        ]
+        let _ = nz_execute(0x300e, mut io, Action { kind: "fixed", channel: "fan", duty: 84 })?
+        assert io.writes[1].slice(0, 4) == [0x72, 2, 1, 1]
+        assert io.writes[1].slice(4, 43) == Vec.filled(39, 84u8)
+        assert io.writes[1][43] == 100
+        let _ = nz_execute(0x3008, mut io, Action { kind: "fixed", channel: "pump", duty: 0 })?
+        assert io.writes[2][4] == 20
+        let z = nz_execute(0x3008, mut io, Action { kind: "status" })?
+        assert z.len() == 5
+        assert z[1] == reading("Pump speed", 873u16, "rpm")
+        assert z[4] == reading("Fan duty", 0u8, "%")
+        assert io.writes[3].slice(0, 2) == [0x74, 1]
+    }
+}
+
+test "Kraken hwmon takes priority unless direct access requested" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.write_text("temp1_input", "20900")?
+        std.sys.write_text("fan1_input", "2499")?
+        std.sys.write_text("pwm1", "0")?
+        std.sys.write_text("pwm1_enable", "0")?
+        let io = Transport {}
+        let d = Device { product_id: 0x2007, hwmon: .Some(".") }
+        let rows = nz_kraken(d, .X3, mut io, Action { kind: "status" }, d.hwmon)?
+        assert rows[0] == reading("Liquid temperature", 20.9f64, "°C")
+        let a = Action { kind: "fixed", channel: "pump", duty: 84 }
+        let _ = nz_kraken(d, .X3, mut io, a, d.hwmon)?
+        assert std.sys.Fs.read_text("pwm1")? == "214"
+        assert std.sys.Fs.read_text("pwm1_enable")? == "1"
+        assert io.writes.is_empty()
+        let _ = nz_kraken(d, .X3, mut io, a, .None)?
+        assert io.writes[0][4] == 84
+    }
+}
+
+test "Smart Device v1 telemetry restores fan order" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [
+            std.enc.hex_decode_vec("043e00056e00000b5b000301000007200002001e00")?,
+            std.enc.hex_decode_vec("04400005b500000b5b000201000007020002001e00")?,
+            std.enc.hex_decode_vec("044000053800000b5b000201000007120102001e00")?
+        ] }
+        let rows = nz_execute(0x1714, mut io, Action { kind: "status" })?
+        assert rows[0] == reading("Fan 1 speed", 1461u16, "rpm")
+        assert rows[5] == reading("Fan 2 voltage", 11.91f64, "V")
+        assert rows[11].value == .Null
+        assert rows[12] == reading("Noise level", 63u8, "dB")
+    }
+}
+
+test "Smart Device v2 and H1 fan reports" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [
+            std.enc.hex_decode_vec("67023a003f00185732533230312003000200000000000000fc030000000000000000000000000000322828000000000032282800000000003000000000000000")?,
+            std.enc.hex_decode_vec("75021320020d85bcabab94188f5f010000a00f0032020284021e1e02f9066464")?
+        ] }
+        let a = Action { kind: "status" }
+        let rows = nz_execute(0x2006, mut io, a)?
+        assert rows[0] == reading("Fan 1 control mode", "PWM", "")
+        assert rows[2] == reading("Fan 1 speed", 1020u16, "rpm")
+        assert rows[9] == reading("Noise level", 48u8, "dB")
+        let h1 = nz_execute(0x2015, mut io, a)?
+        assert h1[2] == reading("Fan 1 speed", 644u16, "rpm")
+        assert h1[5] == reading("Fan 2 speed", 1785u16, "rpm")
+        assert h1[6] == reading("Pump speed", 4000u16, "rpm")
+    }
+}
+
+test "NZXT Control Hub interleaved initialization and synchronized channels" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [
+            std.enc.hex_decode_vec("2103db51079a171b41508bbd7819050000000000000000000000000000000000001d00000000001300000000000000000000000000000000000000000000000000")?,
+            Vec.zeroed_u8(64),
+            std.enc.hex_decode_vec("1102db51079a171b41508bbd7819222001010005003030303030303030303030")?
+        ] }
+        let rows = nz_execute(0x2022, mut io, Action { kind: "initialize" })?
+        assert rows[0] == reading("Firmware version", "1.0.5", "")
+        assert rows[1] == reading("LED 4 accessory 1", "F360 RGB Core", "")
+        assert io.writes.len() == 4
+        let _ = nz_execute(0x2022, mut io, Action { kind: "fixed", channel: "sync", duty: 75 })?
+        assert io.writes[8].slice(0, 8) == [0x62, 1, 16, 0, 0, 0, 0, 75]
+        let a = Action { kind: "color", channel: "sync", mode: "fixed", colors: [[255, 3, 4]] }
+        let _ = nz_execute(0x2022, mut io, a)?
+        let channels: [u8; 5] = [2, 1, 4, 8, 16]
+        for i in 0..5u64 {
+            assert io.writes[9 + 2 * i].slice(0, 7) == [0x26, 4, channels[i], 0, 3, 255, 4]
+            assert io.writes[10 + 2 * i].slice(0, 3) == [0x26, 6, channels[i]]
+        }
+        a.channel = "led6"
+        assert (try nz_execute(0x2022, mut io, a)).is_err()
+        a.channel = "led1"
+        a.mode = "fading"
+        a.colors = Vec.filled(9, Vec.zeroed_u8(3))
+        assert (try nz_execute(0x2022, mut io, a)).is_err()
+        assert io.writes.len() == 19
+    }
+}
+
+test "NZXT short status reports fail without writing" {
+    provide { Native, std.sys.Host } {
+        let pids: [u16; 5] = [0x170e, 0x2007, 0x1714, 0x2015, 0x2022]
+        for pid in pids {
+            let io = Transport { replies: [[0]] }
+            assert (try nz_execute(pid, mut io, Action { kind: "status" })).is_err()
+            assert io.writes.is_empty()
+        }
+    }
+}
+
+test "NZXT byte order and timing across controller generations" {
+    provide { Native } {
+        let io = Transport {}
+        let a = Action { kind: "color", channel: "sync", mode: "fixed", colors: [[12, 34, 56]] }
+        nz_lighting(.Kraken2, mut io, a, Options {})?
+        nz_lighting(.Smart2, mut io, a, Options {})?
+        a.channel = "ring"
+        nz_lighting(.X3, mut io, a, Options {})?
+        a.channel = "led3"
+        nz_lighting(.Rgb2023, mut io, a, Options {})?
+        assert io.writes[0].slice(0, 11) == [2, 0x4c, 0, 0, 2, 34, 12, 56, 12, 34, 56]
+        assert io.writes[1].slice(0, 13) == [0x28, 3, 3, 0, 0, 2, 0, 0, 1, 0, 34, 12, 56]
+        assert io.writes[2].slice(0, 10) == [0x2a, 4, 2, 2, 0, 50, 0, 34, 12, 56]
+        assert io.writes[3].slice(0, 10) == [0x2a, 4, 4, 4, 0, 50, 0, 34, 12, 56]
+        assert io.writes[2].slice(55, 60) == [0, 1, 0, 8, 3]
+        a.channel = "led1"
+        a.mode = "covering-marquee"
+        a.colors = [[1, 2, 3]]
+        nz_lighting(.Rgb2023, mut io, a, Options { backward: true, speed: .Some("slowest") })?
+        assert io.writes[4].slice(0, 10) == [0x2a, 4, 1, 1, 4, 0x5e, 1, 2, 1, 3]
+        assert io.writes[4].slice(55, 60) == [2, 1, 0, 8, 3]
+    }
+}
+
+test "NZXT independent palettes and wings" {
+    provide { Native } {
+        let io = Transport {}
+        let a = Action { kind: "color", channel: "ring", mode: "super-fixed", colors: [[1, 2, 3], [4, 5, 6]] }
+        nz_lighting(.X3, mut io, a, Options {})?
+        assert io.writes[0].len() == 124
+        assert io.writes[0].slice(0, 10) == [0x22, 0x10, 2, 0, 2, 1, 3, 5, 4, 6]
+        assert io.writes[1] == padded([0x22, 0x11, 2], 64)?
+        assert io.writes[2].slice(0, 5) == [0x22, 0xa0, 2, 0, 1]
+        a.channel = "led"
+        nz_lighting(.Smart, mut io, a, Options {})?
+        assert io.writes[3].slice(5, 11) == [2, 1, 3, 5, 4, 6]
+        assert io.writes[4] == padded([3], 65)?
+        a.channel = "sync"
+        a.mode = "wings"
+        nz_lighting(.Smart2, mut io, a, Options {})?
+        assert io.writes[7].slice(28, 31) == [2, 1, 3]
+        assert io.writes[15] == padded([0x22, 3, 3, 8], 64)?
+    }
+}
+
+test "NZXT firmware keeps the first reply, Grid reads only mandatory bytes" {
+    provide { Native, std.sys.Host } {
+        let fw = padded([0x11, 1], 64)?
+        fw.copy_from_slice(17, [3, 4, 5], 0, 3)
+        let led = padded([0x21, 3], 64)?
+        led[14] = 2
+        let grid = Vec.zeroed_u8(15)
+        grid[11] = 1
+        grid[14] = 7
+        let io = Transport { replies: [move fw, padded([0x11, 1], 64)?, move led, move grid] }
+        let init = Action { kind: "initialize" }
+        let rows = nz_execute(0x2006, mut io, init)?
+        assert rows[0] == reading("Firmware version", "3.4.5", "")
+        assert nz_execute(0x1711, mut io, init)? == [reading("Firmware version", "1.7", "")]
+    }
+}
+
+test "Kraken diagnostics preserve missing LEDs and skip reporting" {
+    provide { Native, std.sys.Host } {
+        let fw = padded([0x11, 1], 64)?
+        fw.copy_from_slice(17, [4, 5, 6], 0, 3)
+        let led = padded([0x21, 3], 64)?
+        led.copy_from_slice(14, [3, 4, 0xfe, 0, 1], 0, 5)
+        led[21] = 0x10
+        let io = Transport { replies: [led.clone(), fw.clone(), move fw, led.clone()] }
+        let info = Kraken3Info.read_with(0x2007, mut io)?
+        assert info.firmware_version == [4, 5, 6]
+        assert info.lcd.is_none()
+        let lights = info.leds ?? fail Error { message: "missing LED query result" }
+        assert lights.external == [4, 0xfe]
+        assert nzxt_accessory_name(lights.external[1]) == "Unknown"
+        assert lights.pump_ring == .Some(true)
+        assert lights.pump_logo == .Some(false)
+        assert io.writes == [padded([0x10, 1], 64)?, padded([0x20, 3], 64)?]
+        assert (try nz_execute(0x2007, mut io, Action { kind: "initialize" })).is_err()
+        led[27] = 0x11
+        assert nzxt_parse_led_info(0x2014, led)?.pump_logo == .Some(true)
+        assert (try nzxt_parse_led_info(0x3008, led)).is_err()
+        assert (try nzxt_parse_led_info(0x2007, led.slice(0, 27))).is_err()
+    }
+}
+
+test "Kraken LCD diagnostics and initialization distinguish newer models" {
+    provide { Native, std.sys.Host } {
+        let lcd = padded([0x31, 1], 64)?
+        lcd[24] = 60
+        lcd[26] = 3
+        let led = padded([0x21, 3], 64)?
+        led[14] = 1
+        led[15] = 4
+        let pids: [u16; 5] = [0x3008, 0x300c, 0x300e, 0x3012, 0x3014]
+        for pid in pids {
+            let io = Transport { replies: [padded([0x11, 1], 64)?, lcd.clone(), led.clone()] }
+            let info = Kraken3Info.read_with(pid, mut io)?
+            let screen = info.lcd ?? fail Error { message: "missing LCD" }
+            assert screen.degrees() == 270
+            assert info.leds.is_some() == (pid == 0x3008)
+            assert !(io.writes.any { packet => packet[0] == 0x70 })
+        }
+        let io = Transport { replies: [padded([0x11, 1], 64)?, lcd.clone(), move led] }
+        assert nz_execute(0x3008, mut io, Action { kind: "initialize" })? == [
+            reading("Firmware version", "0.0.0", ""),
+            reading("LCD Brightness", 60u8, "%"),
+            reading("LCD Orientation", 270u16, "°"),
+            reading("LED accessory 1", "HUE 2 LED Strip 300 mm", "")
+        ]
+        assert (try nzxt_parse_firm_info(lcd)).is_err()
+        assert (try nzxt_parse_lcd_info(lcd.slice(0, 26))).is_err()
+        assert (try nzxt_parse_firm_info([0x11, 1])).is_err()
+    }
+}
+
+test "NZXT single diagnostic requests avoid initialization" {
+    provide { Native } {
+        let d = Device { vendor_id: 0x1e71, product_id: 0x1714 }
+        let smart = std.enc.hex_decode_vec("043e00056e00000b5b000301000007200002001e00")?
+        let fw = padded([0x11, 2], 64)?
+        fw.copy_from_slice(17, [1, 0, 5], 0, 3)
+        let lcd = padded([0x31, 1], 64)?
+        lcd[24] = 60
+        lcd[26] = 3
+        let io = Transport { replies: [smart.clone(), move smart, move fw, move lcd] }
+        assert nzxt_diagnose_with(d, mut io, .Firmware)? == [reading("Firmware version", "1.7", "")]
+        let lighting = nzxt_diagnose_with(d, mut io, .Lighting)?
+        assert lighting[2] == reading("LED count (total)", 20u16, "")
+        assert io.writes.is_empty()
+        d.product_id = 0x2022
+        assert nzxt_diagnose_with(d, mut io, .Firmware)? == [reading("Firmware version", "1.0.5", "")]
+        assert io.writes == [padded([0x10, 2], 64)?]
+        d.product_id = 0x3014
+        assert (try nzxt_diagnose_with(d, mut io, .Lighting)).is_err()
+        assert nzxt_diagnose_with(d, mut io, .Lcd)? == [
+            reading("LCD Brightness", 60u8, "%"),
+            reading("LCD Orientation", 270u16, "°")
+        ]
+        assert io.writes.len() == 2
+        assert io.writes[1] == padded([0x30, 1], 64)?
+    }
+}
+
+test "Control Hub accepts both fan subcommands" {
+    provide { Native, std.sys.Host } {
+        let m = std.enc.hex_decode_vec("6701db51079a171b41508bbd781905ff000000010200000000000000000035056f020000000000001e1e1e1e1e0000001919191e1e000000000000000000000000")?
+        for sub in 1..=2u8 {
+            m[1] = sub
+            let io = Transport { replies: [m.clone()] }
+            let rows = nz_execute(0x2022, mut io, Action { kind: "status" })?
+            assert rows.contains(reading("Fan 4 speed", 1333u16, "rpm"))
+            assert rows.contains(reading("Fan 5 speed", 623u16, "rpm"))
+        }
+    }
+}
+
+test "Kraken LCD rotation, RGB565 packing and double buffering" {
+    provide { Native, std.sys.Host } {
+        let lcd = padded([0x31, 1], 64)?
+        lcd[24] = 50
+        let fw = padded([0x11, 1], 64)?
+        fw[17] = 2
+        let io = Transport { replies: [lcd.clone(), move lcd, move fw] }
+        let a = Action { kind: "screen", channel: "lcd", mode: "orientation", value: .Some("90") }
+        let _ = nz_execute(0x3008, mut io, a)?
+        assert io.writes[1].slice(0, 8) == [48, 2, 1, 50, 0, 0, 1, 1]
+        a.mode = "gif"
+        assert (try nz_execute(0x300e, mut io, a)).is_err()
+        assert io.writes.len() == 4
+        let src: Vec<u8> = [255, 0, 255, 0, 255, 0, 0, 0, 255, 255, 0, 0]
+        let data = nz_pixels(src, 2, 1, true)?
+        assert data == [0, 31, 0xf8, 31, 0xf8, 0, 7, 0xe0]
+        assert nz_pixels(src, 2, 2, false)?.slice(0, 4) == [255, 0, 0, 0]
+        assert nz_pixels(src, 2, 3, false)?.slice(0, 4) == [0, 255, 0, 0]
+        let tx = Transport { replies: Vec.filled(4, Vec.zeroed_u8(64)) }
+        nz_upload(mut tx, 6, data, 512)?
+        assert tx.writes.len() == 8
+        assert tx.writes[0].slice(0, 5) == [0x36, 1, 0, 1, 6]
+        assert tx.writes[1][12] == 6
+        assert tx.writes[2] == data
+        assert tx.writes.slice(0, 4) == tx.writes.slice(4, 8)
+    }
+}
+
+test "Kraken LCD allocates before streaming and switching" {
+    provide { Native } {
+        let io = Transport { replies: Vec.filled(17, Vec.zeroed_u8(64)) }
+        let ok = Vec.zeroed_u8(64)
+        ok[14] = 1
+        let deleted = ok.clone()
+        deleted[0] = 0x33
+        deleted[1] = 2
+        io.replies.push(move deleted)
+        io.replies.push(ok.clone())
+        io.replies.push(Vec.zeroed_u8(64))
+        io.replies.push(move ok)
+        nz_upload(mut io, 2, Vec.zeroed_u8(320 * 320 * 4), 512)?
+        assert io.writes.len() == 823
+        assert io.writes[18].slice(0, 9) == [50, 1, 0, 1, 0, 0, 145, 1, 1]
+        assert io.writes[20] == [18, 250, 1, 232, 171, 205, 239, 152, 118, 84, 50, 16, 2, 0, 0, 0, 0, 64, 6, 0]
+        assert io.writes[21].len() == 512
+        assert io.writes[822].slice(0, 4) == [56, 1, 4, 0]
+    }
+}
+
+test "Kraken LCD avoids overlap when replacing an image" {
+    let slots: Vec<NzBucket> = [
+        NzBucket { start: 0, size: 1, used: true },
+        NzBucket { start: 1, size: 30, used: true }
+    ]
+    assert nz_placement(slots, 0, 1) == .Some(0)
+    assert nz_placement(slots, 0, 2) == .Some(31)
+    assert nz_placement(slots, 0, NZ_MEMORY_KIB) == .None
+}
+
+test "Kraken live operations reject invalid inputs before connecting" {
+    provide { Native, std.sys.MemFs } {
+        let d = Device {}
+        assert (try Kraken2Info.read(d)).is_err()
+        assert (try Kraken3Info.read(d)).is_err()
+        assert (try nzxt_diagnose(d, .Firmware)).is_err()
+        d.driver = "Kraken2"
+        d.product_id = 0x1715
+        assert (try d.set_kraken2_instantaneous_speed("pump", 84)).is_err()
+        d.product_id = 0x170e
+        assert (try d.set_kraken2_instantaneous_speed("fan2", 84)).is_err()
+        assert (try d.set_kraken2_instantaneous_speed("pump", 101)).is_err()
+    }
+}
+
+test "Kraken GIF round trip and static image double buffering with ImageMagick" {
+    provide { Native, std.sys.Host } {
+        let check = std.sys.command("magick")
+        check.args = ["-version"]
+        // The protocol tests above run even when the optional image decoder is absent.
+        let version: Option<std.sys.Output> = try std.sys.Process.run(check)
+        let dir = std.r#test.TempDir.with_prefix("kraken")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let original = dir.join("two frames.gif")?
+        let resized = dir.join("screen.gif")?
+        // A 1x1 GIF with a black frame followed by a red frame.
+        let source = std.enc.hex_decode_vec("47494638396101000100800000000000ff000021f904000a0000002c000000000100010000020244010021f904000a0000002c00000000010001000002024c01003b")?
+        std.sys.Fs.write(original, source)?
+        if version.is_none() {
+            assert (try image_gif(original, 320, 1)).is_err()
+        } else {
+            let lcd = padded([0x31, 1], 64)?
+            lcd[26] = 1
+            let io = Transport { replies: [lcd.clone()] }
+            io.replies.append_move(Vec.filled(17, Vec.zeroed_u8(64)))
+            let ok = Vec.zeroed_u8(64)
+            ok[14] = 1
+            let deleted = ok.clone()
+            deleted[0] = 0x33
+            deleted[1] = 2
+            io.replies.push(move deleted)
+            io.replies.push(ok.clone())
+            io.replies.push(Vec.zeroed_u8(64))
+            io.replies.push(move ok)
+            let a = Action { kind: "screen", channel: "lcd", mode: "gif", value: .Some(original.clone()) }
+            let _ = nz_execute(0x3008, mut io, a)?
+            assert io.writes[21][12] == 1
+            let data: Vec<u8> = []
+            for i in 22..(io.writes.len() - 2) { data.push_bytes(io.writes[i]) }
+            assert le(data, 6)? == 320
+            assert le(data, 8)? == 320
+            std.sys.Fs.write(resized, data)?
+            let decode = std.sys.command("magick")
+            decode.args = [move resized, "-resize", "1x1", "-depth", "8", "rgb:-"]
+            let output = std.sys.run_bytes(decode, 64)?
+            assert output.stdout == [0, 0, 0, 255, 0, 0]
+
+            let fw = padded([0x11, 1], 64)?
+            fw[17] = 2
+            let tx = Transport { replies: [move lcd, move fw, [0], [0], [0], [0]] }
+            a.mode = "static"
+            let _ = nz_execute(0x300e, mut tx, a)?
+            assert tx.writes.len() == 10
+            assert tx.writes[4] == Vec.zeroed_u8(115200)
+            assert tx.writes[4] == tx.writes[8]
+        }
+    }
+}

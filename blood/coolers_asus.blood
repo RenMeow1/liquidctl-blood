@@ -1,0 +1,127 @@
+// Copyright Florian Freudiger, Bloodhundur, CaseySJ and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn asus_send(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    io.write(padded(data, 65)?)?
+}
+
+priv fn asus_request(mut io: Transport, cmd: u8, minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    io.clear()?
+    asus_send(mut io, [0xec, cmd])?
+    let msg = io.read_min(65, minimum)?
+    if msg[0] != 0xec || msg[1] != (cmd & 0x7f) {
+        fail Error { message: "unexpected ASUS reply to 0x${std.enc.hex_str([cmd])}" }
+    }
+    move msg
+}
+
+priv fn asus_run(
+    d: Device, mut io: Transport, a: Action, o: Options,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    if a.kind == "initialize" {
+        let status = coolers_diagnose_with(d, mut io, .Firmware)?
+        if d.driver == "AuraLed" { asus_send(mut io, [0xec, 0x35, 0, 0, 0, 0])? }
+        return move status
+    }
+    let gen2 = d.product_id == 0x1988
+    let duty = std.num.min(a.duty, 100)
+    match d.driver {
+        "AsusRyuo" if a.kind == "status" => {}
+        "AsusRyuo" if a.kind == "fixed" => {
+            if a.channel != "fans" && a.channel != "fan" { fail Error { message: "expected fans" } }
+            asus_send(mut io, [0xec, 0x2a, duty])?
+        }
+        "AsusRyujin" if a.kind == "status" => {
+            let duties = asus_diagnose(d, mut io, .CoolerDuty)?
+            let speeds = asus_diagnose(d, mut io, .CoolerStatus)?
+            let status: Vec<Reading> = [
+                speeds[0].clone(), duties[0].clone(), speeds[1].clone(), duties[1].clone(), speeds[2].clone(),
+            ]
+            if gen2 {
+                status.append_move(asus_diagnose(d, mut io, .ControllerDuty)?)
+                status.append_move(asus_diagnose(d, mut io, .ControllerSpeeds)?)
+            }
+            return move status
+        }
+        "AsusRyujin" if a.kind == "fixed" => ryujin_speed(mut io, gen2, a.channel, duty)?
+        "AuraLed" if a.kind == "status" => return aura_configuration(mut io, o.debug)?
+        "AuraLed" if a.kind == "color" => aura_color(d, mut io, a)?
+        _ => fail Error { message: "unsupported operation for ${d.description}" }
+    }
+    []
+}
+
+priv fn asus_firmware(d: Device, mut io: Transport) -> Reading needs { Native } fails { Error } {
+    let ryuo = d.driver == "AsusRyuo"
+    let start: u64 = if d.driver == "AsusRyujin" { 3 } else { 2 }
+    let msg = asus_request(mut io, 0x82, if ryuo { 3 } else { start + 15 })?
+    let end = if ryuo { msg.len() } else { start + 15 }
+    let value = ""
+    for i in start..end {
+        if ryuo && msg[i] == 0 { break }
+        if !ryuo || msg[i] < 128 { std.text.push_scalar(mut value, msg[i].to_u32()) }
+    }
+    reading("Firmware version", value, "")
+}
+
+priv fn asus_diagnose(
+    d: Device, mut io: Transport, query: CoolerDiagnostic,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    let ryujin = d.driver == "AsusRyujin"
+    let gen2 = ryujin && d.product_id == 0x1988
+    match query {
+        .Firmware => [asus_firmware(d, mut io)?]
+        .AuraConfiguration if d.driver == "AuraLed" => aura_configuration(mut io, true)?
+        .CoolerDuty if ryujin => {
+            let msg = asus_request(mut io, 0x9a, 6)?
+            [reading("Pump duty", msg[4], "%"), reading("Pump fan duty", msg[5], "%")]
+        }
+        .CoolerStatus if ryujin => {
+            let temp: u64 = if gen2 { 3 } else { 5 }
+            let fan: u64 = if gen2 { 7 } else { 10 }
+            let msg = asus_request(mut io, 0x99, fan + 2)?
+            [
+                reading("Liquid temperature", msg[temp].to_f64() + msg[temp + 1].to_f64() / 10.0, "°C"),
+                reading("Pump speed", le(msg, temp + 2)?, "rpm"),
+                reading("Pump fan speed", le(msg, fan)?, "rpm"),
+            ]
+        }
+        .ControllerDuty if gen2 => {
+            let msg = asus_request(mut io, 0xa1, 5)?
+            let duty = std.f64.round_ties_even(msg[4].to_f64() / 255.0 * 100.0).to_u8()
+            [reading("External fan duty", duty, "%")]
+        }
+        .ControllerSpeeds if gen2 => {
+            let msg = asus_request(mut io, 0xa0, 11)?
+            let speeds: Vec<Reading> = []
+            // The controller reports fan 4 first.
+            let offsets: Vec<u64> = [5, 7, 9, 3]
+            for i in 0..offsets.len() {
+                speeds.push(reading("External fan ${i + 1} speed", le(msg, offsets[i])?, "rpm"))
+            }
+            move speeds
+        }
+        _ => fail Error { message: "unsupported ASUS diagnostic for ${d.description}" }
+    }
+}
+
+priv fn ryujin_speed(
+    mut io: Transport, gen2: bool, channel: str, duty: u8,
+) needs { Native } fails { Error } {
+    let external = gen2 && (channel == "external-fans" || channel == "fans")
+    if !external && channel != "pump" && channel != "pump-fan" {
+        fail Error { message: "invalid Ryujin channel $channel" }
+    }
+    if channel != "external-fans" {
+        // Each report changes both duties, so read the other setting first.
+        let msg = asus_request(mut io, 0x9a, 6)?
+        let index: u64 = if channel == "pump" { 4 } else { 5 }
+        if msg[index] != duty {
+            msg[index] = duty
+            let selector: u8 = if gen2 { 0 } else { 1 }
+            asus_send(mut io, [0xec, 0x1a, selector, msg[4], msg[5]])?
+        }
+    }
+    if external { asus_send(mut io, [0xec, 0x21, 0, 0, percent_byte(duty)])? }
+}

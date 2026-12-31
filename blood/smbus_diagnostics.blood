@@ -1,0 +1,121 @@
+// Linux adapter inventory and kernel-managed EEPROMs.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const SMBUS_ROOT: str = "/sys/bus/i2c/devices"
+
+pub struct LinuxEeprom { pub name: str, pub data: Vec<u8> }
+
+@derive(Eq, Show)
+pub struct SmbusAdapter {
+    priv path: str
+    pub number: u32
+    pub description: Option<str>
+    pub parent_driver: Option<str>
+    pub parent_vendor: Option<u16>
+    pub parent_device: Option<u16>
+    pub parent_subsystem_vendor: Option<u16>
+    pub parent_subsystem_device: Option<u16>
+}
+
+pub fn SmbusAdapter.name(bus: SmbusAdapter) -> str { "i2c-${bus.number}" }
+
+pub fn SmbusAdapter.display(bus: SmbusAdapter) -> str {
+    if bus.description is .Some(name) { return "${bus.name()}: $name" }
+    bus.name()
+}
+
+priv fn smbus_pci_id(path: str) -> Option<u16> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(path) ?? return .None
+    (try hex(raw.trim())).ok()
+}
+
+priv fn smbus_inspect(root: str, name: str) -> Option<SmbusAdapter> needs { std.sys.Fs } {
+    if !name.starts_with("i2c-") { return .None }
+    let n = std.num.parse_u64(name[4..name.len()]) ?? return .None
+    if n > 0xffffffff || name != "i2c-$n" { return .None }
+    let path = std.path.join(root, name)
+    let resolved = std.sys.Fs.resolve(path) ?? return .None
+    let info = std.sys.Fs.stat(resolved) ?? return .None
+    if !(info.kind is .Dir) { return .None }
+    let parent = std.path.join(path, "device")
+    let driver = std.sys.Fs.read_link(std.path.join(parent, "driver")) ?? ""
+    let description: Option<str> = .None
+    let raw: Option<str> = try std.sys.Fs.read_text(std.path.join(path, "name"))
+    if raw is .Some(text) {
+        description = .Some(text.trim_end())
+    }
+    .Some(SmbusAdapter {
+        path: move path, number: n.to_u32(), description: move description
+        parent_driver: (try std.path.file_name(driver)).ok()
+        parent_vendor: smbus_pci_id(std.path.join(parent, "vendor"))
+        parent_device: smbus_pci_id(std.path.join(parent, "device"))
+        parent_subsystem_vendor: smbus_pci_id(std.path.join(parent, "subsystem_vendor"))
+        parent_subsystem_device: smbus_pci_id(std.path.join(parent, "subsystem_device"))
+    })
+}
+
+priv fn smbus_entries(root: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Error } {
+    if !std.os.linux() { return [] }
+    std.sys.Fs.list(root) catch {
+        std.sys.IoError { kind: .NotFound, .. } => []
+        std.sys.IoError { .. } => fail Error { message: "cannot list adapters in $root" }
+    }
+}
+
+/// Inventory without opening i2c-dev. Adapters are sorted by bus number.
+pub fn smbus_adapters() -> Vec<SmbusAdapter> needs { std.sys.Fs } fails { Error } {
+    let result: Vec<SmbusAdapter> = []
+    for entry in smbus_entries(SMBUS_ROOT)? {
+        if smbus_inspect(SMBUS_ROOT, entry.name) is .Some(bus) { result.push(bus) }
+    }
+    result.sort_by_key { bus => bus.number }
+    move result
+}
+
+priv fn smbus_eeprom(bus: SmbusAdapter, address: u8, expected: Option<str>) -> Option<LinuxEeprom> needs { std.sys.Fs } fails { Error } {
+    if address >= 0x80 { fail Error { message: "expected a 7-bit EEPROM address" } }
+    let id = std.enc.hex_str([0, address])
+    let dir = std.path.join(bus.path, "${bus.number}-$id")
+    let raw = std.sys.Fs.read_text(std.path.join(dir, "name")) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => fail Error { message: "reading EEPROM name at $dir" }
+        std.Malformed { .. } => fail Error { message: "invalid EEPROM name at $dir" }
+    }
+    let name = raw.trim()
+    if expected is .Some(want) && want != name { return .None }
+    let data = std.sys.Fs.read(std.path.join(dir, "eeprom")) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { .. } => fail Error { message: "reading EEPROM at $dir" }
+    }
+    .Some(LinuxEeprom { name: move name, data: move data })
+}
+
+pub fn SmbusAdapter.load_eeprom(bus: SmbusAdapter, address: u8) -> Option<LinuxEeprom> needs { std.sys.Fs } fails { Error } {
+    smbus_eeprom(bus, address, .None)?
+}
+
+priv fn smbus_connect(bus: SmbusAdapter, address: u8, writable: bool) -> SmbusConnection needs { I2c } fails { Error } {
+    let fd = I2c.open(bus.number, address)
+    if fd < 0 {
+        fail Error { message: "opening /dev/${bus.name()} at ${smbus_address(address)} (errno ${-fd}, check i2c-dev and permissions)" }
+    }
+    SmbusConnection { fd, writable }
+}
+
+priv fn smbus_address(address: u8) -> str { "0x${std.enc.hex_str([address])}" }
+
+/// Direct diagnostics require smbus and smbus_raw. Writes require smbus_write.
+/// Never open reserved addresses, SPD EEPROMs or page controls directly.
+pub fn SmbusAdapter.open(bus: SmbusAdapter, address: u8, o: Options) -> SmbusConnection needs { I2c, std.sys.Fs } fails { Error } {
+    o.require("smbus")?
+    o.require("smbus_raw")?
+    if address < 8 || address > 0x77 { fail Error { message: "reserved I²C address ${smbus_address(address)}" } }
+    if (address >= 0x30 && address <= 0x37) || (address >= 0x50 && address <= 0x57) {
+        fail Error { message: "SPD address excluded from direct access" }
+    }
+    if smbus_inspect(SMBUS_ROOT, bus.name()) != .Some(bus.clone()) {
+        fail Error { message: "I²C adapter changed, rediscover adapters" }
+    }
+    smbus_connect(bus, address, o.unsafe_features.contains("smbus_write"))?
+}

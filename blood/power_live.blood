@@ -1,0 +1,75 @@
+// Typed diagnostics on a discovered controller.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Read a PMBus register without exposing raw USB access. Use .None for global registers.
+pub fn Device.read_pmbus(d: Device, o: Options, cmd: PmbusCommand, page: Option<u8>, size: u64)
+    -> Vec<u8> needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "CorsairHidPsu" && d.driver != "NzxtEPsu" {
+        fail Error { message: "expected a PMBus PSU" }
+    }
+    power_check_direct(d, o)?
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    read_pmbus(d, mut io, o, cmd, page, size)?
+}
+
+/// Read HXi/RMi uptime, fan control and over-current protection settings.
+pub fn Device.corsair_diagnostics(d: Device, o: Options)
+    -> CorsairDiagnostics needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "CorsairHidPsu" { fail Error { message: "expected a Corsair HXi/RMi PSU" } }
+    power_check_direct(d, o)?
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    CorsairDiagnostics.read_with(mut io)?
+}
+
+/// Read only the E-series firmware register, in device and CAM formats.
+pub fn Device.nzxt_psu_firmware(d: Device) -> NzxtFirmware needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "NzxtEPsu" { fail Error { message: "expected an NZXT E-series PSU" } }
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    NzxtFirmware.read_with(mut io)?
+}
+
+/// Read controller firmware and serial number from a single sensor report.
+pub fn Device.aquacomputer_info(d: Device) -> AquacomputerInfo needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "Aquacomputer" { fail Error { message: "expected an Aquacomputer device" } }
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    AquacomputerInfo.read(d, mut io)?
+}
+
+/// Fetch the full control report and verify the CRC without changing settings.
+pub fn Device.aquacomputer_control_report(d: Device, o: Options)
+    -> Vec<u8> needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "Aquacomputer" { fail Error { message: "expected an Aquacomputer device" } }
+    power_check_direct(d, o)?
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    aquacomputer_control_report(d, mut io, o)?
+}
+
+test "Power diagnostics check controller family and kernel ownership before connecting" {
+    provide { Native, std.sys.Host } {
+        let psu = Device { driver: "CorsairHidPsu", hwmon: .Some("hwmon") }
+        let aqua = Device { driver: "Aquacomputer", hwmon: .Some("hwmon") }
+        let options = Options {}
+        assert (try psu.aquacomputer_info()).is_err()
+        assert (try psu.nzxt_psu_firmware()).is_err()
+        assert (try aqua.corsair_diagnostics(options)).is_err()
+        assert (try psu.aquacomputer_control_report(options)).is_err()
+        assert (try aqua.read_pmbus(options, .ReadVin, .None, 2)).is_err()
+        let .Err(err) = try psu.read_pmbus(options, .ReadVin, .None, 2) else { assert false; return }
+        assert err.message.contains("kernel driver")
+        let .Err(fan) = try psu.corsair_diagnostics(options) else { assert false; return }
+        assert fan.message.contains("kernel driver")
+        let .Err(report) = try aqua.aquacomputer_control_report(options) else { assert false; return }
+        assert report.message.contains("kernel driver")
+    }
+}

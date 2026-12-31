@@ -1,0 +1,166 @@
+// Copyright (C) 2021 Andrew Udvare, Aapo Kössi and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn msi_u8(s: str) -> u8 fails { Error } {
+    std.num.parse_u8(s) ?? fail Error { message: "expected an integer in 0..255" }
+}
+
+priv fn msi_u16(s: str) -> u16 fails { Error } {
+    std.num.parse_u16(s) ?? fail Error { message: "expected an integer in 0..65535" }
+}
+
+priv fn msi_ascii(message: str, limit: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let count: u64 = 0
+    for c in message.chars() {
+        if count == limit { break }
+        let code: u32 = c
+        if code < 128 { out.push(code.to_u8()) }
+        count += 1
+    }
+    move out
+}
+
+pub fn coreliquid_cpu_message(mut io: Transport, message: str) needs { Native } fails { Error } {
+    msi_send(mut io, 0x90, msi_ascii(message, 60))?
+}
+
+pub fn coreliquid_user_message(mut io: Transport, message: str) needs { Native } fails { Error } {
+    let payload = msi_ascii(message, 61)
+    payload.push(' ')
+    msi_send(mut io, 0x93, payload)?
+}
+
+pub fn coreliquid_gameboot(mut io: Transport, selection: u8, message: str) needs { Native } fails { Error } {
+    let data: Vec<u8> = [selection]
+    data.append_copy(msi_ascii(message, 60))
+    msi_send(mut io, 0x73, data)?
+}
+
+pub fn coreliquid_show_sensors(mut io: Transport, keys: Vec<str>, smart: bool) needs { Native } fails { Error } {
+    let names: Vec<str> = ["cpu_freq", "cpu_temp", "gpu_freq", "gpu_usage", "fan_pump", "fan_radiator", "fan_cpumos"]
+    let data: Vec<u8> = Vec.filled(8, 0)
+    for key in keys {
+        let i = names.index_of(std.text.ascii_lower_str(key)) ?? fail Error { message: "unknown sensor $key" }
+        data[i] = 1
+    }
+    if data[5] != 0 { data[7] = if smart { 3 } else { 1 } }
+    msi_send(mut io, 0x71, data)?
+}
+
+pub fn coreliquid_brightness(mut io: Transport, level: u8, direction: u8) needs { Native } fails { Error } {
+    msi_send(mut io, 0x7e, [std.num.min(level, 100), std.num.min(direction, 3)])?
+}
+
+pub fn coreliquid_cpu_status(mut io: Transport, frequency: u16, temp: u16) needs { Native } fails { Error } {
+    let data: Vec<u8> = []
+    data.push_u16_le(frequency)
+    data.push_u16_le(temp)
+    msi_send(mut io, 0x85, data)?
+}
+
+pub fn coreliquid_gpu_status(mut io: Transport, frequency: u16, usage: u16) needs { Native } fails { Error } {
+    let data: Vec<u8> = []
+    data.push_u16_le(frequency)
+    data.push_u16_le(usage)
+    msi_send(mut io, 0x86, data)?
+}
+
+pub fn coreliquid_set_time(mut io: Transport, date: str, time: str) needs { Native } fails { Error } {
+    let d = std.time.parse_date(date) ?? fail Error { message: "expected YYYY-MM-DD" }
+    let parts = time.split(":")
+    if d.year < 2000 || d.year > 2099 || parts.len() != 3 { fail Error { message: "invalid year or time" } }
+    let h = msi_u8(parts[0])?
+    let m = msi_u8(parts[1])?
+    let s = msi_u8(parts[2])?
+    if h >= 24 || m >= 60 || s >= 60 { fail Error { message: "expected HH:MM:SS" } }
+    // 1970-01-01 was Thursday, day 3 with Monday as day 0.
+    let weekday = ((std.time.days_from_civil(d) + 3) % 7).to_u8()
+    msi_send(mut io, 0x83, [(d.year - 2000).to_u8(), d.month, d.day, weekday, h, m, s])?
+}
+
+priv fn msi_bitmap(rgb: Vec<u8>) -> Vec<u8> fails { Error } {
+    // The OLED's "GIF" protocol accepts a 240 by 320 Windows BMP in bottom-up BGR order.
+    if rgb.len() != 230400 { fail Error { message: "expected 240x320 RGB data" } }
+    let bmp = padded(['B', 'M'], 54)?
+    bmp.put_u32_le(2, 230454)
+    bmp.put_u32_le(10, 54)
+    bmp.put_u32_le(14, 40)
+    bmp.put_u32_le(18, 240)
+    bmp.put_u32_le(22, 320)
+    bmp.put_u16_le(26, 1)
+    bmp.put_u16_le(28, 24)
+    bmp.put_u32_le(34, 230400)
+    for y in 0..320u64 {
+        for x in 0..240u64 {
+            let i = ((319 - y) * 240 + x) * 3
+            bmp.push(rgb[i + 2])
+            bmp.push(rgb[i + 1])
+            bmp.push(rgb[i])
+        }
+    }
+    move bmp
+}
+
+pub fn coreliquid_upload(mut io: Transport, banner: bool, slot: u8, bitmap: Vec<u8>) needs { Native } fails { Error } {
+    if banner && slot < 4 { fail Error { message: "cannot overwrite preset banners" } }
+    if bitmap.is_empty() || bitmap.len() > 1048576 { fail Error { message: "empty or oversized Coreliquid image" } }
+    let cmd: u8 = if banner { 0xd0 } else { 0xc0 }
+    let header: Vec<u8> = []
+    header.push_u32_le(bitmap.len().to_u32())
+    header.push(slot)
+    msi_send(mut io, cmd, header)?
+    sleep_ms(2000)
+    let pos: u64 = 0
+    let sum: u64 = 0
+    while pos < bitmap.len() {
+        let end = std.num.min(pos + 60, bitmap.len())
+        msi_send(mut io, cmd + 1, bitmap.slice(pos, end))?
+        for i in pos..end { sum += bitmap[i].to_u64() }
+        pos = end
+    }
+    let checksum = coreliquid_display_checksum(mut io, if banner { .Banner } else { .Gif })?
+    if checksum.to_u64() != (sum & 65535) { fail Error { message: "Coreliquid upload checksum mismatch" } }
+}
+
+priv fn msi_upload_file(mut io: Transport, banner: bool, slot: u8, path: str) needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    if banner && slot < 4 { fail Error { message: "cannot overwrite preset banners" } }
+    let rgb = image_rgb(path, 240, 320)?
+    coreliquid_upload(mut io, banner, slot, msi_bitmap(rgb)?)?
+}
+
+pub fn coreliquid_screen(mut io: Transport, mode: str, value: str) needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    let args = value.split(";")
+    let n = args.len()
+    match mode {
+        "hardware" => coreliquid_show_sensors(mut io, args, true)?,
+        "image" if n == 2 => {
+            let kind = msi_u8(args[0])?
+            let slot = msi_u8(args[1])?
+            msi_send(mut io, 0x70, [0, slot])?
+            msi_send(mut io, 0x70, [std.num.min(kind, 1), slot])?
+        },
+        "image" if n == 3 && args[0] == "1" => msi_upload_file(mut io, false, msi_u8(args[1])?, args[2])?,
+        "banner" if n == 3 || n == 4 => {
+            let kind = msi_u8(args[0])?
+            let slot = msi_u8(args[1])?
+            if n == 4 { msi_upload_file(mut io, true, slot, args[3])? }
+            coreliquid_user_message(mut io, args[2])?
+            msi_send(mut io, 0x79, [kind, slot])?
+        },
+        "clock" if n == 1 => msi_send(mut io, 0x7a, [std.num.min(msi_u8(args[0])?, 2)])?,
+        "settings" if n == 2 => coreliquid_brightness(mut io, msi_u8(args[0])?, msi_u8(args[1])?)?,
+        "disable" => msi_send(mut io, 0x7f, [])?,
+        "set-time" if n == 2 => coreliquid_set_time(mut io, args[0], args[1])?,
+        "hardware-update" if n == 4 => {
+            let temp = msi_u16(args[0])?
+            let cpu = msi_u16(args[1])?
+            let gpu = msi_u16(args[2])?
+            let usage = msi_u16(args[3])?
+            coreliquid_cpu_status(mut io, cpu, temp)?
+            coreliquid_gpu_status(mut io, gpu, usage)?
+        },
+        _ => fail Error { message: "invalid Coreliquid screen mode or arguments for $mode" }
+    }
+}

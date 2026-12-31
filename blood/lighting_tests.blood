@@ -1,0 +1,128 @@
+// Replays of liquidctl and liquidrs controller reports.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "Fusion accepts the 8297 zero report ID and resets all eight channels" {
+    provide { Native } {
+        let r: Vec<u8> = [0, 1, 0, 1, 1, 0, 6, 0, 0, 0, 0, 0]
+        r.append_copy(std.bytes.of_str("IT8297BX-GBX570"))
+        r.push(0)
+        let io = Transport { replies: [move r, [0xcc, 1]] }
+        let a = Action { kind: "initialize" }
+        let rows = fusion_run(mut io, a, Options {})?
+        assert rows == [reading("Hardware name", "IT8297BX-GBX570", ""), reading("Firmware version", "1.0.6.0", "")]
+        assert io.writes[0] == padded([0xcc, 0x60], 64)?
+        reset_fusion_channels(mut io)?
+        assert io.writes.len() == 10
+        for i in 0..8u64 { assert io.writes[1 + i] == padded([0xcc, 0x20 + i.to_u8()], 64)? }
+        assert io.writes[9] == padded([0xcc, 0x28, 0xff], 64)?
+        assert (try fusion_run(mut io, a, Options {})).is_err()
+    }
+}
+
+test "Fusion sync encodes BGR colors and little endian pulse durations" {
+    provide { Native } {
+        let io = Transport {}
+        let a = Action { kind: "color", channel: "sync", mode: "pulse", colors: [[255, 0, 128]] }
+        let _ = fusion_run(mut io, a, Options { speed: .Some("faster") })?
+        assert io.writes.len() == 9
+        let p = io.writes[2]
+        assert p.slice(0, 3) == [0xcc, 0x22, 4]
+        assert p.slice(14, 17) == [128, 0, 255]
+        assert p.slice(22, 28) == [0xe8, 3, 0xe8, 3, 0xf4, 1]
+        assert io.writes[8] == padded([0xcc, 0x28, 0xff], 64)?
+    }
+}
+
+test "Fusion timing tables match captured flash and cycle intervals" {
+    let c: Vec<Vec<u8>> = [[0, 0, 0]]
+    assert fusion_effect("flash", c, "slowest")?.slice(22, 28) == [100, 0, 100, 0, 0x60, 9]
+    assert fusion_effect("flash", c, "slower")?.slice(22, 28) == [100, 0, 100, 0, 0x90, 8]
+    assert fusion_effect("double-flash", c, "normal")?.slice(22, 28) == [100, 0, 100, 0, 0x90, 8]
+    assert fusion_effect("double-flash", c, "ludicrous")?.slice(22, 28) == [100, 0, 100, 0, 0x40, 6]
+    assert fusion_effect("color-cycle", [], "fastest")?.slice(22, 28) == [0x26, 2, 0xc2, 1, 0, 0]
+    assert (try fusion_effect("fixed", [], "normal")).is_err()
+}
+
+test "UNI controller modes and fixed fan speed" {
+    provide { Native } {
+        let io = Transport {}
+        assert (try set_uni_mode(0x7750, mut io, 0, .Fixed)).is_err()
+        assert (try set_uni_mode(0xa104, mut io, 5, .Auto)).is_err()
+        set_uni_mode(0x7750, mut io, 1, .Auto)?
+        set_uni_mode(0xa101, mut io, 2, .Fixed)?
+        set_uni_mode(0xa102, mut io, 4, .Auto)?
+        let _ = uni_run(0xa103, mut io, Action { kind: "fixed", channel: "fan4", duty: 50 })?
+        assert io.writes == [[224, 16, 49, 17], [224, 16, 66, 32], [224, 16, 98, 136], [224, 16, 98, 128], [224, 35, 0, 54]]
+    }
+}
+
+test "UNI revisions have distinct speed ranges and RPM offsets" {
+    provide { Native } {
+        let pids: Vec<u16> = [0x7750, 0xa100, 0xa101, 0xa102, 0xa103, 0xa104, 0xa105]
+        let speeds: Vec<Vec<u8>> = [[40, 71], [40, 71], [40, 71], [10, 56], [7, 54], [7, 54], [7, 54]]
+        for i in 0..pids.len() {
+            let pid = pids[i]
+            assert uni_speed_byte(pid, 0) == speeds[i][0]
+            assert uni_speed_byte(pid, 50) == speeds[i][1]
+            assert uni_speed_byte(pid, 100) == 100
+            let r: Vec<u8> = if i < 4 { [224] } else { [224, 0] }
+            r.append_copy([1, 2, 3, 4, 5, 6, 7, 8])
+            let io = Transport { replies: Vec.filled(4, move r) }
+            let rows = uni_run(pid, mut io, Action { kind: "status" })?
+            assert rows[0] == reading("Fan 1 speed", 258u16, "rpm")
+            assert rows[3] == reading("Fan 4 speed", 1800u16, "rpm")
+        }
+        let io = Transport { replies: [[224, 0, 1]] }
+        assert (try uni_fan_rpm(0xa104, mut io, 1)).is_err()
+    }
+}
+
+test "GA II response fragments and firmware identity" {
+    provide { Native } {
+        let first: Vec<u8> = [1, 0x86, 0, 0, 0, 50]
+        first.append_copy(std.bytes.of_str("N9,01,HS,SQ,CA_II-Vision,V2.01.02E,1.4"))
+        let second: Vec<u8> = [1, 0x86, 0, 0, 1, 27]
+        second.append_copy(std.bytes.of_str("Oct 22 2024,10:39:15"))
+        let io = Transport { replies: [
+            padded(first, 64)?, padded(second, 64)?,
+            [1, 0x86, 0, 0, 0, 1, 65], [1, 0x86, 0, 0, 1, 1, 66],
+            padded([1, 0x86, 0, 0, 0, 60], 64)?, [1, 0x86, 0, 0, 2, 2, 1, 2]
+        ] }
+        let a = Action { kind: "initialize" }
+        let rows = ga2_run(mut io, a, Options {})?
+        assert rows[0] == reading("Firmware version", "N9,01,HS,SQ,CA_II-Vision,V2.01.02E,1.4 Oct 22 2024,10:39:15", "")
+        assert (try ga2_run(mut io, a, Options {})).is_err()
+        assert (try ga2_response(mut io, 0x86, 0)).is_err()
+    }
+}
+
+test "GA II handshake handles truncation and programs separate fan and pump duties" {
+    provide { Native } {
+        let io = Transport { replies: [[1, 0x81, 0, 0, 0, 7, 5, 0xa0, 10, 0x6e, 1, 37, 8], [1, 0x81, 0, 0, 0, 7, 5]] }
+        let a = Action { kind: "status" }
+        let rows = ga2_run(mut io, a, Options {})?
+        assert io.writes[0] == [1, 0x81, 0, 0, 0, 0]
+        assert rows[0] == reading("Liquid temperature", 37.8f64, "°C")
+        assert rows[1] == reading("Fan speed", 1440u16, "rpm")
+        assert rows[3] == reading("Pump speed", 2670u16, "rpm")
+        assert (try ga2_run(mut io, a, Options {})).is_err()
+        let _ = ga2_run(mut io, Action { kind: "fixed", channel: "fan", duty: 50 }, Options {})?
+        let _ = ga2_run(mut io, Action { kind: "fixed", channel: "pump", duty: 75 }, Options {})?
+        assert io.writes[2] == padded([1, 0x8b, 0, 0, 0, 2, 0, 50], 64)?
+        assert io.writes[3] == padded([1, 0x8a, 0, 0, 0, 2, 0, 75], 64)?
+    }
+}
+
+test "GA II uses distinct offsets for pump and fan effects" {
+    let o = Options { speed: .Some("slower"), backward: true }
+    let colors: Vec<Vec<u8>> = [[0, 0, 255], [255, 0, 255], [255, 0, 0], [0, 255, 0]]
+    let fan = ga2_lighting(Action { channel: "fan", mode: "rainbow", colors: colors.clone() }, o)?
+    let pump = ga2_lighting(Action { channel: "pump", mode: "static", colors: move colors }, o)?
+    assert fan.slice(0, 9) == [1, 0x85, 0, 0, 0, 20, 5, 4, 1]
+    assert fan.slice(9, 21) == [0, 0, 255, 255, 0, 255, 255, 0, 0, 0, 255, 0]
+    assert fan.slice(21, 26) == [1, 0, 0, 0, 24]
+    assert pump.slice(0, 10) == [1, 0x83, 0, 0, 0, 19, 0, 3, 4, 1]
+    assert pump.slice(10, 22) == fan.slice(9, 21)
+    assert pump[22] == 1
+}

@@ -1,0 +1,162 @@
+// MSI 0x52 and 0x53 report regressions.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "MSI board snapshot and adjusted Corsair quantity" {
+    provide { Native } {
+        let b = CoreliquidBoard.new()
+        let zero = b.as_report()
+        zero[62] = 0
+        let io = Transport { replies: [b.as_report(), b.as_report(), move zero, Vec.filled(185, 0x51), Vec.filled(184, 0x52)] }
+        let raw = CoreliquidBoard.read(mut io, false)?
+        assert raw == b
+        let settings = raw.device_settings()
+        assert !settings.fan && settings.fan_type == 1 && settings.corsair_device_quantity == 19
+        assert !settings.ll120_outer_individual && settings.led_num_jcorsair == 10
+        assert settings.led_num_jrainbow1 == 20 && settings.led_num_jrainbow2 == 20
+        let style = raw.style(.Onboard0)
+        assert style.effect_name() == .Some("rainbow wave")
+        assert style.speed == 0 && style.brightness == 10 && style.user_defined
+        assert CoreliquidBoard.read(mut io, true)?.device_settings().corsair_device_quantity == 18
+        assert CoreliquidBoard.read(mut io, true)?.as_report()[62] == 0
+        assert (try CoreliquidBoard.read(mut io, false)).is_err()
+        assert (try CoreliquidBoard.read(mut io, false)).is_err()
+        assert io.writes.is_empty()
+    }
+}
+
+test "MSI board style preserves device and synchronization bits" {
+    let r = CoreliquidBoard.new().as_report()
+    r[61] = 0xf2
+    r[62] = 0x4f
+    r[72] = 0x83
+    r[82] = 0xff
+    let b = CoreliquidBoard.from_report(r)?
+    let device = b.device_settings()
+    device.fan = true
+    device.fan_type = 2
+    device.corsair_device_quantity = 5
+    device.ll120_outer_individual = false
+    b.set_device_setting(device)
+    assert b.as_report().slice(61, 63) == [0xf5, 0x17]
+    assert b.as_report()[72] == 0x82
+    let sync = BoardSyncSettings { combine_jpipe2: true, combine_jrainbow1: true }
+    b.set_sync_setting(sync)
+    assert b.as_report()[78] == 40 && b.as_report()[82] == 0xe2
+    let style = CoreliquidStyle { lighting_mode: 20, brightness: 5, speed: 2, user_defined: false }
+    b.set_style(.Onboard0, style)
+    b.set_style(.Jcorsair, style)
+    b.set_colors(.Onboard0, [1, 2, 3], [4, 5, 6])?
+    assert b.as_report().slice(74, 83) == [20, 1, 2, 3, 22, 4, 5, 6, 0x62]
+    assert b.device_settings() == device && b.sync_settings() == sync
+    assert b.style(.Onboard0) == style
+    assert b.colors(.Onboard0) == [[1, 2, 3], [4, 5, 6]]
+}
+
+test "MSI board commit clamps firmware limits without mutating source" {
+    provide { Native } {
+        let io = Transport {}
+        let b = CoreliquidBoard.new()
+        for i in 0..5u64 { b.set_cycle_number(i.to_u8(), 255 - i.to_u8())? }
+        assert (try b.set_cycle_number(5, 10)).is_err()
+        assert (try b.set_cycle_by_area(.Jrgb2, 10)).is_err()
+        b.apply(mut io, false)?
+        assert b.as_report()[41] == 255
+        let sent = io.writes[0]
+        assert sent[41] == 100 && sent[52] == 100 && sent[62] == 20 && sent[63] == 12
+        assert sent[20] == 252 && sent[30] == 251 && sent[184] == 0
+        CoreliquidBoard.new().apply(mut io, true)?
+        let saved = CoreliquidBoard.new().as_report()
+        saved[184] = 1
+        assert io.writes[1] == saved
+    }
+}
+
+test "MSI effects preserve B931 direction bits and other lighting zones" {
+    provide { Native } {
+        let b = CoreliquidBoard.new()
+        b.set_direction_b931_only(true, [true, false, true, false, true])?
+        let r = b.as_report()
+        assert r[83] == 1 && r[39] == 129 && r[61] == 130 && r[50] == 129 && r[19] == 128 && r[29] == 129
+        let io = Transport { replies: [move r, CoreliquidBoard.new().as_report()] }
+        msi_color(mut io, "steady", [[1, 2, 3]], Options {})?
+        assert io.writes[0].slice(31, 40) == [1, 1, 2, 3, 41, 0, 0, 0, 129]
+        b.set_direction_b931_only(false, Vec.filled(5, false))?
+        assert b == CoreliquidBoard.new()
+        msi_color(mut io, "clock", [[255, 255, 0], [0, 255, 255]], Options { speed: .Some("2"), brightness: .Some(5) })?
+        assert io.writes[1].slice(31, 40) == [20, 255, 255, 0, 22, 0, 255, 255, 128]
+        assert io.writes[1][184] == 1
+    }
+}
+
+test "MSI synchronized presets set both color fields" {
+    let b = CoreliquidBoard.new()
+    let rgb: Vec<u8> = [19, 21, 23]
+    let modes: Vec<str> = ["disable", "steady", "breathing", "flashing", "rainbow wave"]
+    for mode in modes {
+        b.set_sync_setting(BoardSyncSettings {})
+        b.set_all(mode, rgb)?
+        let colors = b.colors(.Onboard0)
+        assert colors[0] == colors[1]
+        if mode == "disable" || mode == "rainbow wave" {
+            assert colors[0] == [0, 0, 0]
+        } else { assert colors[0] == rgb }
+        assert b.style(.Onboard0).effect_name() == .Some(mode.clone())
+        assert b.as_report()[78] == 0xa9 && b.as_report()[82] == 0xbf
+    }
+}
+
+test "MSI indexed updates validate every pixel before editing" {
+    let frame = CoreliquidFrame.new(.Rainbow2)
+    frame.set_per_led_index([
+        CoreliquidPixel { index: 2, color: [11, 12, 13] },
+        CoreliquidPixel { index: 239, color: [1, 2, 3] },
+        CoreliquidPixel { index: 1, color: [4, 5, 6] },
+        CoreliquidPixel { index: 1, color: [7, 8, 9] }
+    ])?
+    let bad: Vec<CoreliquidPixel> = [
+        CoreliquidPixel { index: 1, color: [0, 0, 0] },
+        CoreliquidPixel { index: 240, color: [0, 0, 0] }
+    ]
+    assert (try frame.set_per_led_index(bad)).is_err()
+    let p = frame.report()
+    assert p.slice(0, 13) == [0x53, 0x37, 4, 1, 0, 0, 0, 7, 8, 9, 11, 12, 13]
+    assert p.slice(721, 725) == [1, 2, 3, 0]
+    frame.clear()
+    assert frame.rgb_bytes() == Vec.zeroed_u8(720)
+    assert CoreliquidFrame.from_rgb(.Rainbow1, [5, 6]) == CoreliquidFrame.new(.Rainbow1)
+    assert CoreliquidFrame.from_rgb(.Rainbow1, [5, 6, 7, 8]).rgb_bytes().slice(0, 6) == [5, 6, 7, 8, 0, 0]
+    let full = CoreliquidFrame.from_rgb(.Rainbow1, Vec.filled(725, 0xabu8))
+    assert full.report().slice(723, 725) == [0xab, 0]
+}
+
+test "MSI direct mode sends the area selector then one complete frame" {
+    provide { Native } {
+        let areas: Vec<CoreliquidLeds> = [.Rainbow1, .Rainbow2, .Corsair, .Onboard]
+        let offsets: Vec<u64> = [31, 42, 53, 74]
+        let kinds: Vec<u8> = [4, 4, 5, 6]
+        let ports: Vec<u8> = [0, 1, 0, 0]
+        for i in 0..areas.len() {
+            let io = Transport { replies: [padded([0x52], 185)?] }
+            assert (try set_coreliquid_leds(mut io, .Rainbow1, Vec.filled(201, [0, 0, 0]))).is_err()
+            assert io.writes.is_empty()
+            set_coreliquid_leds(mut io, areas[i], [[1, 2, 3], [4, 5, 6]])?
+            assert io.writes.len() == 2
+            assert io.writes[0][offsets[i]] == 37 && io.writes[0][184] == 0
+            assert io.writes[1] == padded([0x53, 0x37, kinds[i], ports[i], 1, 2, 3, 4, 5, 6], 725)?
+        }
+    }
+}
+
+test "MSI direct control preserves Corsair SP fan type" {
+    let b = CoreliquidBoard.new()
+    let device = b.device_settings()
+    device.fan = true
+    device.fan_type = 0
+    b.set_device_setting(device)
+    b.set_per_led_mode(.Corsair)
+    assert b.as_report().slice(61, 64) == [129, 20, 10]
+    b = CoreliquidBoard.new()
+    b.set_per_led_mode(.Corsair)
+    assert b.as_report().slice(61, 64) == [130, 0, 240]
+}

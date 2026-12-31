@@ -1,0 +1,171 @@
+// Based on liquidctl's kraken2, kraken3, smart_device and control_hub.
+// Copyright Jonas Malaco, CaseySJ, Tom Frey, Shady Nawara, Joseph Livecchi
+// and contributors. Incorporates work by leaty, Ksenija Stanojevic,
+// Alexander Tong and Jens Neumaier.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Copy, Eq)
+priv enum NzModel {
+    Kraken2, M22, X3, Z3, Lcd2023, Smart, Grid, Smart2, Hue2,
+    HueAmbient, FanOnly, RgbFan, H1, Rgb2023, Hub
+}
+
+priv fn nz_model(pid: u16) -> NzModel fails { Error } {
+    match pid {
+        0x170e => .Kraken2,
+        0x1715 => .M22,
+        0x2007 | 0x2014 => .X3,
+        0x3008 => .Z3,
+        0x300c | 0x300e | 0x3012 | 0x3014 => .Lcd2023,
+        0x1714 => .Smart,
+        0x1711 => .Grid,
+        0x2006 | 0x200d | 0x200f | 0x2009 | 0x200e | 0x2010 => .Smart2,
+        0x2001 => .Hue2,
+        0x2002 => .HueAmbient,
+        0x2011 | 0x2019 | 0x201f => .FanOnly,
+        0x2020 => .RgbFan,
+        0x2015 => .H1,
+        0x2012 | 0x2021 => .Rgb2023,
+        0x2022 => .Hub,
+        _ => fail Error { message: "unknown NZXT product $pid" }
+    }
+}
+
+/// Resolve a HUE 2 accessory ID. Future accessory IDs are reported as Unknown.
+pub fn nzxt_accessory_name(id: u8) -> str {
+    match id {
+        0x01 => "HUE+ LED Strip",
+        0x02 => "AER RGB 1",
+        0x04 => "HUE 2 LED Strip 300 mm",
+        0x05 => "HUE 2 LED Strip 250 mm",
+        0x06 => "HUE 2 LED Strip 200 mm",
+        0x07 => "HUE 2 Cable Comb",
+        0x09 => "HUE 2 Underglow 300 mm",
+        0x0a => "HUE 2 Underglow 200 mm",
+        0x0b => "AER RGB 2 120 mm",
+        0x0c => "AER RGB 2 140 mm",
+        0x10 => "Kraken X (X53, X63 or X73) Pump Ring",
+        0x11 => "Kraken X (X53, X63 or X73) Pump Logo",
+        0x13 => "F120 RGB",
+        0x14 => "F140 RGB",
+        0x17 => "F140 RGB Core",
+        0x1b => "F240 RGB Core",
+        0x1d => "F360 RGB Core",
+        _ => "Unknown",
+    }
+}
+
+priv fn nz_fans(model: NzModel) -> u64 {
+    match model {
+        .Smart | .Smart2 | .FanOnly | .RgbFan => 3,
+        .Grid => 6,
+        .H1 => 2,
+        .Hub => 5,
+        _ => 0
+    }
+}
+
+priv fn nz_leds(model: NzModel) -> u64 {
+    match model {
+        .Smart | .Z3 => 1,
+        .Smart2 | .HueAmbient => 2,
+        .Rgb2023 | .X3 => 3,
+        .Hue2 => 4,
+        .Hub => 5,
+        .RgbFan => 6,
+        _ => 0
+    }
+}
+
+/// Dispatch an NZXT operation using an open controller or a replay transport.
+pub fn nzxt_run(
+    d: Device, mut io: Transport, a: Action, o: Options, mut _state: Map<str, str>,
+) -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    let model = nz_model(d.product_id)?
+    let path: Option<str> = if o.direct_access { .None } else { d.hwmon.clone() }
+    if a.kind == "color" {
+        nz_lighting(model, mut io, a, o)?
+        return []
+    }
+    if a.kind == "screen" {
+        if model != .Z3 && model != .Lcd2023 { fail Error { message: "device has no screen" } }
+        if !std.text.eq_ignore_ascii_case(a.channel, "lcd") { fail Error { message: "expected lcd channel" } }
+        nz_screen(d.product_id, mut io, a)?
+        return []
+    }
+    match model {
+        .Kraken2 | .M22 | .X3 | .Z3 | .Lcd2023 => nz_kraken(d, model, mut io, a, path)?,
+        _ => nz_smart(model, mut io, a, path)?
+    }
+}
+
+priv fn nz_send(mut io: Transport, data: [u8]) needs { Native } fails { Error } {
+    io.write(padded(data, 64)?)?
+}
+
+@derive(Copy)
+priv struct NzReply {
+    cmd: u8
+    sub: u8
+    minimum: u64
+}
+
+// Telemetry can interleave with replies. Keep the first matching report.
+priv fn nz_receive(mut io: Transport, expected: Vec<NzReply>) -> Vec<Vec<u8>> needs { Native } fails { Error } {
+    let reports: Vec<Vec<u8>> = Vec.filled(expected.len(), [])
+    let pending = expected.len()
+    for _ in 0..12u64 {
+        let msg = io.read_min(64, 2)?
+        for i in 0..expected.len() {
+            let spec = expected[i]
+            if msg[0] != spec.cmd || msg[1] != spec.sub || !reports[i].is_empty() { continue }
+            if msg.len() < spec.minimum { fail Error { message: "truncated NZXT report" } }
+            reports[i] = move msg
+            pending -= 1
+            if pending == 0 { return move reports }
+            break
+        }
+    }
+    fail Error { message: "NZXT controller did not return the requested report" }
+}
+
+priv fn nz_request(mut io: Transport, cmd: [u8], minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    nz_send(mut io, cmd)?
+    let reports = nz_receive(mut io, [NzReply { cmd: cmd[0] + 1, sub: cmd[1], minimum }])?
+    reports[0].clone()
+}
+
+priv fn nz_firmware(msg: Vec<u8>) -> Reading {
+    reading("Firmware version", "${msg[17]}.${msg[18]}.${msg[19]}", "")
+}
+
+priv fn nz_channels(msg: Vec<u8>) -> Vec<Vec<u8>> fails { Error } {
+    if msg.len() < 15 { fail Error { message: "missing LED channel count" } }
+    let count = msg[14].to_u64()
+    if msg.len() < 15 + 6 * count { fail Error { message: "truncated NZXT accessory report" } }
+    let channels: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let ids: Vec<u8> = []
+        for j in 0..6u64 {
+            let id = msg[15 + 6 * i + j]
+            if id == 0 { break }
+            ids.push(id)
+        }
+        channels.push(move ids)
+    }
+    move channels
+}
+
+priv fn nz_accessories(model: NzModel, msg: Vec<u8>) -> Vec<Reading> fails { Error } {
+    let rows: Vec<Reading> = []
+    let channels = nz_channels(msg)?
+    for c in 0..channels.len() {
+        for j in 0..channels[c].len() {
+            let key = "LED ${c + 1}"
+            if model != .Rgb2023 { key.push(" accessory ${j + 1}") }
+            rows.push(reading(key, nzxt_accessory_name(channels[c][j]), ""))
+        }
+    }
+    move rows
+}

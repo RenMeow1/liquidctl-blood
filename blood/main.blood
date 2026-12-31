@@ -1,0 +1,78 @@
+// liquidctl command-line interface.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn Cli.action_for(cli: Cli, d: Device) -> Action fails { Error } {
+    let action = cli.action.clone()
+    if action.kind == "profile" && d.driver == "CommanderPro" { action.kind = "rpm" }
+    action.validate(d)?
+    move action
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } fails { Error } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(text) ?? fail Error { message: "writing stdout" }
+}
+
+// Buffer JSON until every controller has completed. Human output can show
+// successful readings even when another controller fails.
+priv fn run(cli: Cli, devices: Vec<Device>, styled: bool,
+    execute: (Device, Action, Options) -> Result<Vec<Reading>, Error>)
+    needs { std.sys.Stdio } fails { Error } {
+    let results: Vec<str> = []
+    let errors: Vec<str> = []
+    if cli.action.kind == "list" {
+        if !cli.json { return print_out(list_text(devices, cli.filter, cli.options.verbose, styled))? }
+        for d in devices { results.push(device_json(d)) }
+    } else {
+        if devices.is_empty() { fail Error { message: "no device matches available drivers and selection criteria" } }
+        if devices.len() != 1 && cli.action.kind != "status" && !(cli.action.kind == "initialize" && cli.all) {
+            fail Error { message: "multiple devices match. Use --match or --pick to select one" }
+        }
+        for d in devices {
+            let a = cli.action_for(d)?
+            if d.driver == "MpgCooler" && a.kind == "profile" {
+                std.sys.Stdio.eprintln("MSI curves use temperature then duty. Keep sending CPU temperature updates for the curve to operate.")
+            }
+            if cli.options.debug {
+                std.sys.Stdio.eprintln("${d.driver} ${plain(d.bus)} at ${plain(d.address)} · ${std.text.show(a)}")
+            }
+            match execute(d, a, cli.options) {
+                .Ok(rows) if !cli.json => print_out(status_text(d, rows, a, styled))?
+                .Ok(rows) if a.kind == "initialize" || a.kind == "status" => results.push(status_json(d, rows))
+                .Ok(_) => ()
+                .Err(e) => errors.push("${plain(d.description)}: ${e.message}")
+            }
+        }
+    }
+    if !errors.is_empty() { fail Error { message: std.text.join(errors, "\n") } }
+    if cli.json {
+        let data = std.text.join(results, ",")
+        print_out("[$data]\n")?
+    }
+}
+
+priv fn command(cli: Cli) needs { Native, I2c, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
+    if cli.action.kind == "help" { return print_out("$HELP\n")? }
+    if cli.action.kind == "version" { return print_out("liquidctl 0.1.0\n")? }
+    let devices = cli.filter.discover(cli.options)?
+    let styled = Native.tty() == 1 && std.sys.Env.var("NO_COLOR").is_none() && std.sys.Env.var("TERM") != .Some("dumb")
+    run(cli, devices, styled) { d, a, o => try d.execute(a, o) }?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, I2cHost, I2c.Live } {
+        let cli = parse(std.os.args()) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("liquidctl: ${plain(message)}")
+                return 2
+            }
+        }
+        command(cli) catch {
+            Error { message } => {
+                std.sys.Stdio.eprintln("liquidctl: $message")
+                return 1
+            }
+        }
+        0
+    }
+}

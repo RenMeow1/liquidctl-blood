@@ -1,0 +1,379 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Copy)
+priv struct NzEffect {
+    code: u8
+    variant: u8
+    modifier: u8
+    minimum: u64
+    maximum: u64
+}
+
+priv fn nz_effect(code: u8, variant: u8, modifier: u8, minimum: u64, maximum: u64) -> NzEffect {
+    NzEffect { code, variant, modifier, minimum, maximum }
+}
+
+priv fn nz_lookup(model: NzModel, name: str) -> NzEffect fails { Error } {
+    match model {
+        .Kraken2 | .M22 => match name {
+            "off" => nz_effect(0, 0, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "super-fixed" => nz_effect(0, 0, 0, 1, 9),
+            "fading" => nz_effect(1, 0, 0, 2, 8),
+            "spectrum-wave" => nz_effect(2, 0, 0, 0, 0),
+            "marquee-3" => nz_effect(3, 0, 0, 1, 1),
+            "marquee-4" => nz_effect(3, 0, 8, 1, 1),
+            "marquee-5" => nz_effect(3, 0, 16, 1, 1),
+            "marquee-6" => nz_effect(3, 0, 24, 1, 1),
+            "covering-marquee" => nz_effect(4, 0, 0, 1, 8),
+            "alternating" => nz_effect(5, 0, 0, 2, 2),
+            "moving-alternating" => nz_effect(5, 8, 0, 2, 2),
+            "breathing" => nz_effect(6, 0, 0, 1, 8),
+            "super-breathing" => nz_effect(6, 0, 0, 1, 9),
+            "pulse" => nz_effect(7, 0, 0, 1, 8),
+            "tai-chi" => nz_effect(8, 0, 0, 2, 2),
+            "water-cooler" => nz_effect(9, 0, 0, 0, 0),
+            "loading" => nz_effect(10, 0, 0, 1, 1),
+            "wings" => nz_effect(12, 0, 0, 1, 1),
+            "super-wave" => nz_effect(13, 0, 0, 1, 8),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        .Smart => match name {
+            "off" => nz_effect(0, 0, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "super-fixed" => nz_effect(0, 0, 0, 1, 40),
+            "fading" => nz_effect(1, 0, 0, 1, 8),
+            "spectrum-wave" => nz_effect(2, 0, 0, 0, 0),
+            "marquee-3" => nz_effect(3, 0, 0, 1, 1),
+            "marquee-4" => nz_effect(3, 0, 8, 1, 1),
+            "marquee-5" => nz_effect(3, 0, 16, 1, 1),
+            "marquee-6" => nz_effect(3, 0, 24, 1, 1),
+            "covering-marquee" => nz_effect(4, 0, 0, 1, 8),
+            "alternating" => nz_effect(5, 0, 0, 2, 2),
+            "moving-alternating" => nz_effect(5, 8, 0, 2, 2),
+            "pulse" => nz_effect(6, 0, 0, 1, 8),
+            "breathing" => nz_effect(7, 0, 0, 1, 8),
+            "super-breathing" => nz_effect(7, 0, 0, 1, 40),
+            "candle" => nz_effect(9, 0, 0, 1, 1),
+            "wings" => nz_effect(12, 0, 0, 1, 1),
+            "super-wave" => nz_effect(13, 0, 0, 1, 40),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        .X3 | .Z3 => match name {
+            "off" => nz_effect(0, 0, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "fading" => nz_effect(1, 0, 1, 1, 8),
+            "super-fixed" => nz_effect(1, 1, 9, 1, 40),
+            "spectrum-wave" => nz_effect(2, 0, 2, 0, 0),
+            "marquee-3" => nz_effect(3, 3, 2, 1, 1),
+            "marquee-4" => nz_effect(3, 4, 2, 1, 1),
+            "marquee-5" => nz_effect(3, 5, 2, 1, 1),
+            "marquee-6" => nz_effect(3, 6, 2, 1, 1),
+            "covering-marquee" => nz_effect(4, 0, 2, 1, 8),
+            "alternating-3" => nz_effect(5, 3, 3, 1, 2),
+            "alternating-4" => nz_effect(5, 4, 3, 1, 2),
+            "alternating-5" => nz_effect(5, 5, 3, 1, 2),
+            "alternating-6" => nz_effect(5, 6, 3, 1, 2),
+            "moving-alternating-3" => nz_effect(5, 3, 4, 1, 2),
+            "moving-alternating-4" => nz_effect(5, 4, 4, 1, 2),
+            "moving-alternating-5" => nz_effect(5, 5, 4, 1, 2),
+            "moving-alternating-6" => nz_effect(5, 6, 4, 1, 2),
+            "pulse" => nz_effect(6, 0, 5, 1, 8),
+            "breathing" => nz_effect(7, 0, 6, 1, 8),
+            "super-breathing" => nz_effect(3, 0, 10, 1, 40),
+            "candle" => nz_effect(8, 0, 0, 1, 1),
+            "starry-night" => nz_effect(9, 0, 5, 1, 1),
+            "rainbow-flow" => nz_effect(11, 0, 2, 0, 0),
+            "super-rainbow" => nz_effect(12, 0, 2, 0, 0),
+            "rainbow-pulse" => nz_effect(13, 0, 2, 0, 0),
+            "loading" => nz_effect(16, 0, 8, 1, 1),
+            "tai-chi" => nz_effect(14, 0, 7, 1, 2),
+            "water-cooler" => nz_effect(15, 0, 6, 2, 2),
+            "wings" => nz_effect(0, 0, 11, 1, 1),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        .Rgb2023 => match name {
+            "off" => nz_effect(0, 9, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "super-fixed" => nz_effect(0, 9, 0, 1, 40),
+            "breathing" => nz_effect(7, 6, 8, 1, 8),
+            "fading" => nz_effect(1, 1, 8, 1, 8),
+            "covering-marquee" => nz_effect(4, 2, 0, 1, 8),
+            "pulse" => nz_effect(6, 5, 8, 1, 1),
+            "spectrum-wave" => nz_effect(2, 2, 0, 0, 0),
+            "alternating" => nz_effect(5, 3, 0, 2, 2),
+            "starry-night" => nz_effect(9, 5, 0, 1, 1),
+            "rainbow-pulse" => nz_effect(13, 2, 0, 0, 0),
+            "rainbow-flow" => nz_effect(11, 2, 0, 0, 0),
+            "super-rainbow" => nz_effect(12, 2, 0, 0, 0),
+            "candle" => nz_effect(8, 0, 0, 0, 1),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        .Hub => match name {
+            "off" => nz_effect(0, 9, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "fading" => nz_effect(1, 1, 0, 1, 8),
+            "spectrum-wave" => nz_effect(2, 2, 0, 0, 0),
+            "covering-marquee" => nz_effect(4, 2, 0, 1, 8),
+            "super-rainbow" => nz_effect(12, 2, 0, 0, 0),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        .Smart2 | .Hue2 | .HueAmbient | .RgbFan => match name {
+            "off" => nz_effect(0, 0, 0, 0, 0),
+            "fixed" => nz_effect(0, 0, 0, 1, 1),
+            "super-fixed" => nz_effect(1, 0, 0, 1, 40),
+            "fading" => nz_effect(1, 0, 0, 1, 8),
+            "spectrum-wave" => nz_effect(2, 0, 0, 0, 0),
+            "marquee-3" => nz_effect(3, 0, 0, 1, 1),
+            "marquee-4" => nz_effect(3, 1, 0, 1, 1),
+            "marquee-5" => nz_effect(3, 2, 0, 1, 1),
+            "marquee-6" => nz_effect(3, 3, 0, 1, 1),
+            "covering-marquee" => nz_effect(4, 0, 0, 1, 8),
+            "alternating-3" => nz_effect(5, 0, 0, 2, 2),
+            "alternating-4" => nz_effect(5, 1, 0, 2, 2),
+            "alternating-5" => nz_effect(5, 2, 0, 2, 2),
+            "alternating-6" => nz_effect(5, 3, 0, 2, 2),
+            "moving-alternating-3" => nz_effect(5, 0, 16, 2, 2),
+            "moving-alternating-4" => nz_effect(5, 1, 16, 2, 2),
+            "moving-alternating-5" => nz_effect(5, 2, 16, 2, 2),
+            "moving-alternating-6" => nz_effect(5, 3, 16, 2, 2),
+            "pulse" => nz_effect(6, 0, 0, 1, 8),
+            "breathing" => nz_effect(7, 0, 0, 1, 8),
+            "super-breathing" => nz_effect(3, 25, 0, 1, 40),
+            "candle" => nz_effect(8, 0, 0, 1, 1),
+            "starry-night" => nz_effect(9, 0, 0, 1, 1),
+            "rainbow-flow" => nz_effect(11, 0, 0, 0, 0),
+            "super-rainbow" => nz_effect(12, 0, 0, 0, 0),
+            "rainbow-pulse" => nz_effect(13, 0, 0, 0, 0),
+            "wings" => nz_effect(0, 0, 0, 1, 1),
+            _ => fail Error { message: "invalid mode $name" }
+        }
+        _ => fail Error { message: "lighting unavailable on this device" }
+    }
+}
+
+priv const NZ_TIMINGS: [[u16; 5]; 12] = [
+    [50, 50, 50, 50, 50],
+    [80, 60, 40, 20, 10],
+    [350, 300, 250, 150, 80],
+    [1600, 1300, 1000, 800, 600],
+    [800, 700, 500, 400, 300],
+    [25, 20, 15, 7, 4],
+    [40, 30, 20, 10, 4],
+    [50, 40, 30, 20, 10],
+    [20, 20, 20, 20, 20],
+    [0, 0, 0, 0, 0],
+    [55, 40, 25, 10, 0],
+    [110, 83, 57, 46, 32],
+]
+
+priv fn nz_lighting(model: NzModel, mut io: Transport, a: Action, o: Options) needs { Native } fails { Error } {
+    let backwards = o.backward || a.mode.contains("backwards-")
+    let name = a.mode.replace("backwards-", "")
+    if (model == .Kraken2 || model == .M22) && name == "super" { name = "super-fixed" }
+    let effect = nz_lookup(model, name)?
+    if a.colors.len() < effect.minimum { fail Error { message: "$name requires at least ${effect.minimum} colors" } }
+    if model == .Hub && a.colors.len() > effect.maximum { fail Error { message: "$name supports at most ${effect.maximum} colors" } }
+    let rgb = a.colors.slice(0, std.num.min(a.colors.len(), effect.maximum))
+    if effect.maximum == 0 && (model != .Hub || name == "off") { rgb.push([0, 0, 0]) }
+    let speed: u8 = match o.effect_speed() {
+        "slowest" => 0,
+        "slower" => 1,
+        "normal" => 2,
+        "faster" => 3,
+        "fastest" => 4,
+        invalid => fail Error { message: "invalid animation speed $invalid" }
+    }
+    let grb: Vec<u8> = []
+    for c in rgb {
+        if c.len() != 3 { fail Error { message: "expected RGB color" } }
+        grb.push_bytes([c[1], c[0], c[2]])
+    }
+    if model == .Kraken2 || model == .M22 || model == .Smart {
+        nz_legacy_lights(model, mut io, a.channel, name, effect, rgb, grb, speed, backwards)?
+        return
+    }
+    let kraken = model == .X3 || model == .Z3
+    let cid: u8 = 0
+    if kraken {
+        cid = match a.channel {
+            "external" => 1,
+            "ring" if model == .X3 => 2,
+            "logo" if model == .X3 => 4,
+            "sync" if model == .X3 => 7,
+            _ => fail Error { message: "unknown Kraken LED channel ${a.channel}" }
+        }
+    } else {
+        let indices = nz_indices(a.channel, "led", nz_leds(model))?
+        if model == .Hub {
+            let channels: [u8; 5] = [2, 1, 4, 8, 16]
+            for i in indices { nz_hub_light(mut io, channels[i], effect, grb, speed, backwards)? }
+            return
+        }
+        for i in indices { cid |= 1 << i.to_u8() }
+    }
+    let code = effect.code
+    let variant = effect.variant
+    let modifier = effect.modifier
+    let index: u8 = if kraken { modifier } else if model == .Rgb2023 { variant } else { 0 }
+    let timing = NZ_TIMINGS[index][speed]
+    let count = rgb.len().to_u8()
+    if effect.maximum == 40 {
+        let leds = padded(grb, 120)?
+        let split: u64 = if kraken { 120 } else { 60 }
+        let first: Vec<u8> = [0x22, 0x10, cid, 0]
+        first.push_bytes(leds.view_range(0, split))
+        io.write(first)?
+        let next: Vec<u8> = [0x22, 0x11, cid, 0]
+        next.push_bytes(leds.view_range(split, 120))
+        nz_send(mut io, next)?
+        let msg: Vec<u8> = [0x22, 0xa0, cid, 0]
+        if kraken {
+            msg.push(code)
+            msg.push_u16_le(timing)
+            msg.push_bytes([8, 0, 0, 0x80])
+        } else if model == .Rgb2023 {
+            msg.push_bytes([1, 0, 0, 8, 0, 0, 0x80])
+        } else {
+            msg.push_bytes([code, variant, 0, 0, 0, 0, 0x64])
+        }
+        msg.push_bytes([0, 0x32, 0, 0, 1])
+        nz_send(mut io, msg)?
+    } else if name == "wings" {
+        nz_wings(mut io, cid, kraken, timing, grb)?
+    } else if kraken || model == .Rgb2023 {
+        let msg: Vec<u8> = [0x2a, 4, cid, cid, code]
+        msg.push_u16_le(timing)
+        msg.push_bytes(grb)
+        msg.resize_u8(55, 0)
+        let reverse: u8 = if backwards { 2 } else { 0 }
+        if kraken {
+            let extra: u8 = if name.contains("marquee") { 4 }
+                else if name == "starry-night" || name.starts_with("moving-") { 1 } else { 0 }
+            let style: u8 = match code { 1 | 6 | 7 => 8, 14 | 15 => 5, 16 => 4, _ => 0 }
+            let size = if code == 3 || code == 5 { variant } else { 3 }
+            let length: u8 = match cid { 2 => 8, 4 => 1, _ => 40 }
+            msg.push_bytes([reverse + extra, if code == 15 { 1 } else { count }, style, length, size])
+        } else {
+            msg.push_bytes([reverse, count, modifier, 8, 3])
+        }
+        nz_send(mut io, msg)?
+    } else {
+        let msg: Vec<u8> = [
+            0x28, 3, cid, 0, code, speed, modifier >> 4, if backwards { 1 } else { 0 },
+            if code == 3 { variant } else { count }, if code == 5 { variant } else { 0 }
+        ]
+        msg.push_bytes(grb)
+        nz_send(mut io, msg)?
+    }
+}
+
+priv fn nz_legacy_lights(model: NzModel, mut io: Transport, channel: str, name: str,
+    effect: NzEffect, rgb: Vec<Vec<u8>>, grb: Vec<u8>, speed: u8, backwards: bool,
+) needs { Native } fails { Error } {
+    let code = effect.code
+    let smart = model == .Smart
+    let header: Vec<u8> = []
+    if smart {
+        if channel != "led" { fail Error { message: "expected led channel" } }
+        header = [2, 0x4b, code, effect.variant]
+        if backwards { header[3] |= 16 }
+    } else {
+        let cid: u8 = match channel {
+            "sync" => 0,
+            "logo" => 1,
+            "ring" => 2,
+            _ => fail Error { message: "unknown LED channel $channel" }
+        }
+        if (code >= 3 && code <= 5) || (code >= 8 && code <= 13) { cid = 2 }
+        header = [2, 0x4c, effect.variant | cid, code]
+        if backwards { header[2] |= 16 }
+    }
+    let independent = name.starts_with("super-")
+    let frames: u64 = if independent { 1 } else { rgb.len() }
+    for i in 0..frames {
+        let msg = header.clone()
+        msg.push(speed | (i.to_u8() << 5) | effect.modifier)
+        if smart {
+            let data: Vec<u8> = []
+            if independent { data = grb.clone() }
+            else {
+                for _ in 0..40u64 { data.push_bytes(grb.view_range(i * 3, i * 3 + 3)) }
+            }
+            let split = std.num.min(data.len(), 57)
+            msg.push_bytes(data.view_range(0, split))
+            io.write(padded(msg, 65)?)?
+            let next: Vec<u8> = [3]
+            next.push_bytes(data.view_range(split, data.len()))
+            io.write(padded(next, 65)?)?
+        } else {
+            // Only the Kraken logo uses GRB.
+            if name == "super-wave" {
+                msg.push_bytes([0, 0, 0])
+                for color in rgb { msg.push_bytes(color) }
+            } else {
+                msg.push_bytes(grb.view_range(i * 3, i * 3 + 3))
+                if independent {
+                    for j in 1..rgb.len() { msg.push_bytes(rgb[j]) }
+                } else {
+                    for _ in 0..8u64 { msg.push_bytes(rgb[i]) }
+                }
+            }
+            io.write(padded(msg, 65)?)?
+        }
+    }
+}
+
+priv fn nz_hub_light(mut io: Transport, cid: u8, effect: NzEffect, grb: Vec<u8>, speed: u8, backwards: bool) needs { Native } fails { Error } {
+    let code = effect.code
+    if code == 0 {
+        let msg: Vec<u8> = [0x26, 4, cid, 0]
+        for _ in 0..24u64 { msg.push_bytes(grb) }
+        io.write(msg)?
+        nz_send(mut io, [0x26, 6, cid, 0, 1, 0, 0, 24, 0, 0, 128, 0, 50, 0, 0, 1])?
+        return
+    }
+    let msg: Vec<u8> = [0x2a, 4, cid, cid, code]
+    msg.push_u16_le(NZ_TIMINGS[effect.variant][speed])
+    msg.push_bytes(grb)
+    msg.resize_u8(if code == 4 { 55 } else { 56 }, 0)
+    if code != 1 { msg.push(if backwards { 2 } else { 0 }) }
+    if !grb.is_empty() { msg.push((grb.len() / 3).to_u8()) }
+    match code {
+        1 => msg.push_bytes([8, 24, 3]),
+        2 => msg.push_bytes([0, 0, 18, 3]),
+        _ => msg.push_bytes([0, 24, 3])
+    }
+    nz_send(mut io, msg)?
+}
+
+priv fn nz_wings(mut io: Transport, cid: u8, kraken: bool, timing: u16, grb: Vec<u8>) needs { Native } fails { Error } {
+    nz_send(mut io, [0x22, 0x10, cid])?
+    nz_send(mut io, [0x22, 0x11, cid])?
+    for i in 0..8u8 {
+        let msg: Vec<u8> = [0x22, 0x20, cid, i, 4]
+        msg.push_u16_le(if kraken { timing } else { 0x39 })
+        msg.push(if i % 4 == 3 { 5 } else { 1 })
+        msg.resize_u8(15, 0)
+        if kraken {
+            if i < 4 { msg.push_bytes([2, 4, 0x84]) } else { msg.push_bytes([2, 0x84, 4]) }
+        } else {
+            msg.push_bytes([6, 5, 0x85, 5, 0x85, 5, 0x85])
+        }
+        msg.resize_u8(28, 0)
+        let count: u64 = if kraken { 2 } else { 8 }
+        for _ in 0..count {
+            for v in grb {
+                msg.push(match i % 4 {
+                    0 => v,
+                    1 => (v.to_u16() * 2 / 5).to_u8(),
+                    2 => v / 10,
+                    _ => 0
+                })
+            }
+        }
+        nz_send(mut io, msg)?
+    }
+    nz_send(mut io, [0x22, 3, cid, 8])?
+}

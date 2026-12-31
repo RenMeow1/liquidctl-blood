@@ -1,0 +1,80 @@
+// NZXT E-series PMBus bridge. SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Eq, Show)
+pub struct NzxtFirmware {
+    pub version: str
+    pub cam: u16
+}
+
+pub fn NzxtFirmware.read(d: Device, mut io: Transport) -> NzxtFirmware needs { Native } fails { Error } {
+    if d.driver != "NzxtEPsu" { fail Error { message: "expected an NZXT E-series PSU" } }
+    NzxtFirmware.read_with(mut io)?
+}
+
+pub fn NzxtFirmware.read_with(mut io: Transport) -> NzxtFirmware needs { Native } fails { Error } {
+    io.clear()?
+    let fw = e_series_read(mut io, .MfrSpecificFc, .None, 2)?
+    if std.enc.hex_nibble(fw[1]).is_none() {
+        fail Error { message: "invalid NZXT firmware major byte ${fw[1]}" }
+    }
+    let version = std.text.from_utf8([fw[1]]) ?? ""
+    std.text.push_u64_pad_start(mut version, fw[0].to_u64(), 3, std.text.Char('0'))
+    let cam = std.num.parse_u64_radix(version, 16) ?? 0
+    NzxtFirmware { version: move version, cam: cam.to_u16() }
+}
+
+priv fn e_series_read(mut io: Transport, cmd: PmbusCommand, page: Option<u8>, size: u64)
+    -> Vec<u8> needs { Native } fails { Error } {
+    if size == 0 || size > 60 { fail Error { message: "expected 1 to 60 reply bytes" } }
+    let n = size.to_u8()
+    let request: Vec<u8> = if page is .Some(p) {
+        if p >= 5 { fail Error { message: "invalid E-series page" } }
+        [0xad, 0, n + 2, 4, 0x60, PmbusCommand.PagePlusRead.code(), 2, p, cmd.code()]
+    } else {
+        [0xad, 0, n + 1, 1, 0x60, cmd.code()]
+    }
+    let offset: u64 = if page.is_some() { 3 } else { 2 }
+    for _ in 0..3 {
+        // Round up the bridge's 2.5 ms settling interval. Retry busy replies.
+        sleep_ms(3)
+        power_send(mut io, request)?
+        let response = io.read(64)?
+        if response.len() >= offset + size && response[0] == 0xaa &&
+            response[1] == request[2] && (page.is_none() || response[2] == n) {
+            return response.slice(offset, offset + size)
+        }
+    }
+    fail Error { message: "invalid NZXT E-series response to ${cmd.code()} after three attempts" }
+}
+
+priv fn e_series_sensor(mut io: Transport, cmd: PmbusCommand, page: Option<u8>, mode: Option<u8>)
+    -> f64 needs { Native } fails { Error } {
+    let data = e_series_read(mut io, cmd, page, 2)?
+    linear_to_float(std.bytes.load_u16_le(data, 0), mode)
+}
+
+priv fn e_series_run(mut io: Transport, a: Action) -> Vec<Reading> needs { Native } fails { Error } {
+    if a.kind == "initialize" { return [] }
+    if a.kind != "status" { fail Error { message: "NZXT E-series PSUs only support monitoring" } }
+    let fw = NzxtFirmware.read_with(mut io)?
+    let rows: Vec<Reading> = [
+        reading("Temperature", e_series_sensor(mut io, .ReadTemperature2, .None, .None)?, "°C"),
+        reading("Fan speed", e_series_sensor(mut io, .ReadFanSpeed1, .None, .None)?, "rpm"),
+        reading("Firmware version", "${fw.version}/${fw.cam}", ""),
+    ]
+    let rails: Vec<str> = [
+        "+12V peripherals", "+12V EPS/ATX12V", "+12V motherboard/PCI-e",
+        "+5V combined", "+3.3V combined",
+    ]
+    for i in 0..rails.len() {
+        let page: Option<u8> = .Some(i.to_u8())
+        let mode = e_series_read(mut io, .VoutMode, page, 1)?[0]
+        if mode >= 32 { fail Error { message: "unsupported VOUT mode $mode" } }
+        let voltage = e_series_sensor(mut io, .ReadVout, page, .Some(mode))?
+        let current = e_series_sensor(mut io, .ReadIout, page, .None)?
+        let watts = e_series_sensor(mut io, .ReadPout, page, .None)?
+        power_rail(mut rows, rails[i], voltage, current, watts)
+    }
+    move rows
+}

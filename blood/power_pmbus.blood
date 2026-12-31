@@ -1,0 +1,171 @@
+// PMBus formats and commands from liquidctl by Jonas Malaco and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// PMBus address direction bit. The low bit is set for reads.
+@derive(Copy, Eq)
+pub enum WriteBit { Write, Read }
+
+pub fn WriteBit.bit(direction: WriteBit) -> u8 {
+    if direction is .Read { 1 } else { 0 }
+}
+
+@derive(Copy, Eq)
+pub enum PmbusCommand {
+    Page
+    ClearFaults
+    PagePlusWrite
+    PagePlusRead
+    VoutMode
+    FanConfig12
+    FanCommand1
+    FanCommand2
+    FanConfig34
+    FanCommand3
+    FanCommand4
+    ReadEin
+    ReadEout
+    ReadVin
+    ReadIin
+    ReadVcap
+    ReadVout
+    ReadIout
+    ReadTemperature1
+    ReadTemperature2
+    ReadTemperature3
+    ReadFanSpeed1
+    ReadFanSpeed2
+    ReadFanSpeed3
+    ReadFanSpeed4
+    ReadDutyCycle
+    ReadFrequency
+    ReadPout
+    ReadPin
+    ReadPmbusRevision
+    MfrId
+    MfrModel
+    MfrRevision
+    MfrLocation
+    MfrDate
+    MfrSerial
+    MfrSpecificD1
+    MfrSpecificD2
+    MfrSpecificD8
+    MfrSpecificDc
+    MfrSpecificEe
+    MfrSpecificF0
+    MfrSpecificFc
+}
+
+pub fn PmbusCommand.code(command: PmbusCommand) -> u8 {
+    match command {
+        .Page => 0x00
+        .ClearFaults => 0x03
+        .PagePlusWrite => 0x05
+        .PagePlusRead => 0x06
+        .VoutMode => 0x20
+        .FanConfig12 => 0x3a
+        .FanCommand1 => 0x3b
+        .FanCommand2 => 0x3c
+        .FanConfig34 => 0x3d
+        .FanCommand3 => 0x3e
+        .FanCommand4 => 0x3f
+        .ReadEin => 0x86
+        .ReadEout => 0x87
+        .ReadVin => 0x88
+        .ReadIin => 0x89
+        .ReadVcap => 0x8a
+        .ReadVout => 0x8b
+        .ReadIout => 0x8c
+        .ReadTemperature1 => 0x8d
+        .ReadTemperature2 => 0x8e
+        .ReadTemperature3 => 0x8f
+        .ReadFanSpeed1 => 0x90
+        .ReadFanSpeed2 => 0x91
+        .ReadFanSpeed3 => 0x92
+        .ReadFanSpeed4 => 0x93
+        .ReadDutyCycle => 0x94
+        .ReadFrequency => 0x95
+        .ReadPout => 0x96
+        .ReadPin => 0x97
+        .ReadPmbusRevision => 0x98
+        .MfrId => 0x99
+        .MfrModel => 0x9a
+        .MfrRevision => 0x9b
+        .MfrLocation => 0x9c
+        .MfrDate => 0x9d
+        .MfrSerial => 0x9e
+        .MfrSpecificD1 => 0xd1
+        .MfrSpecificD2 => 0xd2
+        .MfrSpecificD8 => 0xd8
+        .MfrSpecificDc => 0xdc
+        .MfrSpecificEe => 0xee
+        .MfrSpecificF0 => 0xf0
+        .MfrSpecificFc => 0xfc
+    }
+}
+
+/// Decode the little-endian LINEAR11 word, or ULINEAR16 when VOUT_MODE is supplied.
+pub fn linear_to_float(word: u16, vout_mode: Option<u8>) -> f64 {
+    let mantissa = word.to_i64()
+    let exponent = mantissa >> 11
+    if vout_mode is .Some(mode) {
+        exponent = (mode & 31).to_i64()
+    } else {
+        mantissa &= 2047
+        if mantissa >= 1024 { mantissa -= 2048 }
+    }
+    if exponent >= 16 { exponent -= 32 }
+    mantissa.to_f64() * std.f64.exp2(exponent.to_f64())
+}
+
+/// Choose the smallest signed exponent that can hold the rounded mantissa.
+pub fn float_to_linear11(value: f64) -> u16 fails { Error } {
+    if !value.is_finite() { fail Error { message: "non-finite PMBus value" } }
+    if value == 0.0 { return 0 }
+    let exponent = std.f64.log2(value.abs() / 1023.0).ceil().clamp(-16.0, 15.0)
+    let mantissa = (value * std.f64.exp2(-exponent)).round_ties_even()
+    if mantissa < -1024.0 || mantissa > 1023.0 {
+        fail Error { message: "value exceeds LINEAR11 range" }
+    }
+    let e = (exponent.to_i64() & 31).to_u16()
+    (e << 11) | (mantissa.to_i64() & 2047).to_u16()
+}
+
+/// SMBus packet error code, CRC-8 with polynomial 0x07.
+pub fn compute_pec(bytes: [u8]) -> u8 {
+    let crc: u8 = 0
+    for b in bytes {
+        crc ^= b
+        for _ in 0..8 {
+            crc = if (crc & 0x80) != 0 { (crc << 1) ^ 7 } else { crc << 1 }
+        }
+    }
+    crc
+}
+
+test "PMBus LINEAR11 and ULINEAR16 encodings" {
+    assert linear_to_float(0xe367, .None) == 54.4375
+    assert linear_to_float(0x0367, .Some(0x1c)) == 54.4375
+    assert linear_to_float(0xffff, .Some(0)) == 65535.0
+    assert float_to_linear11(3.3)? == 0xc34d
+    assert (try float_to_linear11(std.f64.NAN)).is_err()
+    assert (try float_to_linear11(1e9)).is_err()
+    for raw in 0..65536u64 {
+        let value = linear_to_float(raw.to_u16(), .None)
+        assert linear_to_float(float_to_linear11(value)?, .None) == value
+    }
+}
+
+test "PMBus packet error code" {
+    assert compute_pec("123456789") == 0xf4
+    assert compute_pec([0x5c]) == 0x93
+    assert compute_pec([0x5c, 0x93]) == 0
+}
+
+test "PMBus direction bits and manufacturer register codes" {
+    assert WriteBit.Write.bit() == 0
+    assert WriteBit.Read.bit() == 1
+    assert PmbusCommand.ReadPmbusRevision.code() == 0x98
+    assert PmbusCommand.MfrSpecificFc.code() == 0xfc
+}

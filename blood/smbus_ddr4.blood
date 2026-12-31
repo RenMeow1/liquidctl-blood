@@ -1,0 +1,95 @@
+// DDR4 thermal sensors and Corsair Vengeance RGB, based on liquidctl.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn smbus_dimms(bus: SmbusAdapter) -> Vec<Device> needs { std.sys.Fs } {
+    let found: Vec<Device> = []
+    let rgb: Vec<Device> = []
+    for slot in 0..8u64 {
+        let address = 0x50u8 + slot.to_u8()
+        let .Some(eeprom) = smbus_eeprom(bus, address, .Some("ee1004")) ?? .None else { continue }
+        let spd = Ddr4Spd.new(eeprom.data) ?? continue
+        if spd.dram_device_type() != .Ddr4Sdram { continue }
+        let maker = spd.module_manufacturer() ?? ""
+        let part = spd.module_part_number() ?? ""
+        for i in 0..part.len() {
+            if part.byte(i) < 32 || part.byte(i) == 127 {
+                part = ""
+                break
+            }
+        }
+        if (spd.module_thermal_sensor() ?? false) {
+            let label = if maker.is_empty() { "DDR4" }
+                else if part.is_empty() { maker.clone() }
+                else { "$maker $part" }
+            found.push(Device {
+                driver: "Ddr4Temperature", bus: bus.name(), address: smbus_address(address)
+                description: "$label DIMM${slot + 1}"
+            })
+        }
+        // Vengeance RGB may expose a sensor even when the thermal bit is clear.
+        if (try spd.module_type()) is .Ok(.Udimm) && maker == "Corsair" && part.starts_with("CMR") {
+            rgb.push(Device {
+                driver: "VengeanceRgb", bus: bus.name(), address: smbus_address(address)
+                description: "Corsair Vengeance RGB DIMM${slot + 1}"
+            })
+        }
+    }
+    found.append_move(move rgb)
+    move found
+}
+
+priv fn smbus_ddr4(mut io: SmbusConnection, a: Action, o: Options) -> Vec<Reading> needs { I2c } fails { Error } {
+    if a.kind == "status" {
+        // Big-endian TSE2004. Drop the alarm flags and the optional two low bits.
+        let raw = std.u16.swap_bytes(io.read_word_data(5)?)
+        let quarters = ((raw >> 2) & 0x07ff).to_i32()
+        if quarters >= 1024 { quarters -= 2048 }
+        return [reading("Temperature", quarters.to_f64() / 4.0, "°C")]
+    }
+    if a.kind != "color" { fail Error { message: "unsupported DDR4 operation" } }
+    let ticks: u8 = match o.effect_speed() {
+        "slowest" => 63
+        "slower" => 48
+        "normal" => 32
+        "faster" => 16
+        "fastest" => 1
+        s => fail Error { message: "invalid Vengeance RGB speed $s" }
+    }
+    let limits: (u8, u64, u64) = match a.mode {
+        "off" => (0, 0, 0)
+        "fixed" => (0, 1, 1)
+        "fading" => (1, 2, 7)
+        "breathing" => (2, 1, 7)
+        _ => fail Error { message: "invalid Vengeance RGB mode ${a.mode}" }
+    }
+    let (code, min_colors, max_colors) = limits
+    if a.colors.len() < min_colors {
+        fail Error { message: "${a.mode} requires at least $min_colors color(s)" }
+    }
+    let colors: Vec<Vec<u8>> = if max_colors == 0 { [[0, 0, 0]] }
+        else { a.colors.slice(0, std.num.min(a.colors.len(), max_colors)) }
+    for c in colors {
+        if c.len() != 3 { fail Error { message: "expected three RGB components" } }
+    }
+    if io.read_byte_data(0xa6)? != 0xba {
+        fail Error { message: "Vengeance RGB controller signature missing" }
+    }
+    if code == 0 {
+        io.write_byte_data(0xa4, 0)?
+    } else {
+        io.write_byte_data(0xa4, std.num.min(o.transition_ticks ?? ticks, 63))?
+        io.write_byte_data(0xa5, std.num.min(o.stable_ticks ?? ticks, 63))?
+    }
+    let reg: u8 = 0xb0
+    for color in colors {
+        for component in color {
+            io.write_byte_data(reg, component)?
+            reg += 1
+        }
+    }
+    io.write_byte_data(0xa7, colors.len().to_u8())?
+    // With one color and nonzero timings, mode zero means breathing.
+    io.write_byte_data(0xa6, if colors.len() == 1 { 0 } else { code })?
+    []
+}

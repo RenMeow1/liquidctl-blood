@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "Corsair live diagnostic rejects unrelated controllers before connecting" {
+    provide { Native, std.sys.Host } {
+        let d = Device { driver: "Kraken2" }
+        let result = try d.corsair_diagnose(.Firmware, Options {})
+        let .Err(err) = result else { fail Error { message: "expected unsupported controller" } }
+        assert err.message == "Corsair diagnostic unsupported by Kraken2"
+    }
+}
+
+test "Corsair profiles reject lighting ports and absent pumps before sending any report" {
+    provide { Native, std.sys.MemFs } {
+        let io = Transport {}
+        let state: Map<str, str> = Map.new()
+        save(mut state, "ports", CommanderPorts { sensors: [1, 1, 1, 1], modes: [2, 2, 2, 2, 2, 2] })
+        let a = Action { kind: "profile", points: [Point { temp: 20, duty: 40 }, Point { temp: 50, duty: 100 }] }
+        for d in models() {
+            match d.driver {
+                "CommanderCore" | "CommanderPro" | "Coolit" | "HydroPlatinum" => {}
+                _ => continue
+            }
+            a.kind = if d.driver == "CommanderPro" { "rpm" } else { "profile" }
+            for channel in ["led", "led1", "led2", "fan0", "fan7", "pump"] {
+                // The Core and ST explicitly support port 0 as a pump.
+                if channel == "pump" && d.driver == "CommanderCore" && d.product_id != 0xc2a { continue }
+                a.channel = channel.clone()
+                assert (try corsair_run(d, mut io, a, Options {}, mut state)).is_err()
+                assert io.writes.is_empty()
+            }
+            if d.driver == "CommanderPro" && !commander_has_fans(d) {
+                a.channel = "sync"
+                assert (try corsair_run(d, mut io, a, Options {}, mut state)).is_err()
+                assert io.writes.is_empty()
+            }
+        }
+    }
+}

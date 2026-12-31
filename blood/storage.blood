@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub struct RuntimeStorage { priv path: str }
+
+priv fn state_directory() -> str needs { std.sys.Env } fails { Error } {
+    if std.os.target() is .Windows { return std.path.join(std.sys.temp_dir(), "liquidrs") }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(base) && base.starts_with("/") {
+        return std.path.join(base, "liquidrs")
+    }
+    let home = std.sys.Env.var("HOME") ?? fail Error { message: "set XDG_RUNTIME_DIR or HOME for controller state" }
+    if std.os.target() is .MacOs { return "$home/Library/Caches/liquidrs" }
+    "$home/.cache/liquidrs"
+}
+
+pub fn RuntimeStorage.new(prefixes: Vec<str>) -> RuntimeStorage needs { std.sys.Env } fails { Error } {
+    let id = std.hash.fnv1a(std.json.encode(prefixes))
+    RuntimeStorage { path: "${state_directory()?}/app-$id.json" }
+}
+
+priv fn device_store(d: Device) -> RuntimeStorage needs { std.sys.Env } fails { Error } {
+    let identity = if d.serial_number is .Some(s) && !s.is_empty() { "serial:$s" }
+        else { "${d.bus}:${d.address}:${std.json.encode(d.port)}" }
+    let id = std.hash.fnv1a(identity)
+    RuntimeStorage { path: "${state_directory()?}/${d.vendor_id}-${d.product_id}-$id.json" }
+}
+
+/// Keep the sentinel locked across the read, device operation and atomic replacement.
+pub fn RuntimeStorage.transaction<R>(store: RuntimeStorage, run: (mut Map<str,str>) -> R from {} fails E) -> R from {}
+    needs { std.sys.Fs } fails { Error, E } {
+    let path = store.path
+    let parent = std.path.parent(path) ?? fail Error { message: "invalid runtime path" }
+    std.sys.Fs.make_dir_all(parent) ?? fail Error { message: "creating $parent" }
+    let lock = std.sys.Fs.lock_path(path) ?? fail Error { message: "locking $path" }
+    defer std.sys.Fs.Lock.release(move lock)
+    let state: Map<str,str> = Map.new()
+    if (std.sys.Fs.exists(path) ?? fail Error { message: "checking $path" }) {
+        let text = std.sys.Fs.read_text(path) ?? fail Error { message: "reading $path" }
+        state = std.json.decode<Map<str,str>>(text) ?? fail Error { message: "invalid state in $path" }
+    }
+    let before = std.json.encode(state)
+    let result = run(mut state)?
+    let after = std.json.encode(state)
+    if before != after {
+        std.sys.Fs.write_atomic(path, after) ?? fail Error { message: "committing $path" }
+    }
+    move result
+}
+
+pub fn RuntimeStorage.get<T: std.Json + std.Clone>(store: RuntimeStorage, key: str, fallback: T) -> T
+    needs { std.sys.Fs } fails { Error } {
+    let raw: str = store.transaction() { mut state => state.get(key) ?? "null" }?
+    std.json.decode<T>(raw) ?? fallback.clone()
+}
+
+pub fn RuntimeStorage.store<T: std.Json>(store: RuntimeStorage, key: str, value: T)
+    needs { std.sys.Fs } fails { Error } {
+    store.transaction() { mut state => save(mut state, key, value) }?
+}
+
+pub fn RuntimeStorage.load_store<T: std.Json + std.Clone>(
+    store: RuntimeStorage, key: str, fallback: T, update: T -> T fails E
+) -> (T,T) needs { std.sys.Fs } fails { Error, E } {
+    let (before, after) = store.transaction() { mut state =>
+        let previous = load(state, key, fallback)
+        let next = update(previous)?
+        let encoded = std.json.encode(next)
+        state.insert(key.clone(), encoded.clone())
+        (std.json.encode(previous), move encoded)
+    }?
+    let old = std.json.decode<T>(before) ?? fail Error { message: "cannot decode previous value" }
+    let new = std.json.decode<T>(after) ?? fail Error { message: "cannot decode updated value" }
+    (move old, move new)
+}

@@ -1,0 +1,20 @@
+Package {
+    name: "liquidrs"
+    version: "0.1.0"
+    entry: "liquidrs.main"
+    ffi: Ffi {
+        symbols: [
+            "lr_scan", "lr_next", "lr_field", "lr_close", "lr_endpoint",
+            "lr_receive", "lr_send", "lr_control", "lr_sleep", "lr_tty", "lr_warn",
+            "lr_i2c_open", "lr_i2c_close", "lr_i2c_xfer"
+        ]
+        common: Link { c_sources: ["native.c", "i2c.c"] }
+        linux: Link { libs: ["usb-1.0", "hidapi-hidraw", "udev"] }
+        macos: Link { libs: ["usb-1.0", "hidapi"] }
+        windows: Link {
+            include_dirs: ["vendor/include"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["libusb-1.0", "hidapi"]
+        }
+    }
+}

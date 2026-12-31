@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "Power diagnostics require direct access and reject non-readable registers" {
+    provide { Native } {
+        let io = Transport {}
+        let names: Vec<str> = ["NzxtEPsu", "CorsairHidPsu"]
+        for name in names {
+            let d = Device { driver: name.clone(), hwmon: .Some("mock") }
+            let direct = Options { direct_access: true }
+            assert (try read_pmbus(d, mut io, Options {}, .ReadVout, .None, 2)).is_err()
+            assert (try read_pmbus(d, mut io, direct, .ReadVout, .Some(0), 63)).is_err()
+            assert (try read_pmbus(d, mut io, direct, .ReadVout, .Some(5), 2)).is_err()
+            assert (try read_pmbus(d, mut io, direct, .ClearFaults, .None, 2)).is_err()
+            assert (try AquacomputerInfo.read(d, mut io)).is_err()
+        }
+        assert io.writes.is_empty()
+    }
+}
+
+test "Corsair PMBus diagnostic restores page zero even after a failed read" {
+    provide { Native } {
+        let d = Device { driver: "CorsairHidPsu" }
+        let registers: Vec<u8> = [0x8b, 0x8c]
+        for register in registers {
+            let io = Transport { replies: [[2, 0, 2], [3, register, 0xd3, 0xd0], [2, 0, 0]] }
+            let result = try read_pmbus(d, mut io, Options {}, .ReadVout, .Some(2), 2)
+            if register == 0x8b { assert result? == [0xd3, 0xd0] } else { assert result.is_err() }
+            assert io.writes.len() == 3
+            assert io.writes[0].slice(0, 4) == [0, 2, 0, 2]
+            assert io.writes[1].slice(0, 3) == [0, 3, 0x8b]
+            assert io.writes[2].slice(0, 4) == [0, 2, 0, 0]
+        }
+    }
+}
+
+test "NZXT E-series firmware and all five PAGE_PLUS_READ rails" {
+    provide { Native, std.sys.Host } {
+        let d = Device { driver: "NzxtEPsu" }
+        let state: Map<str, str> = Map.new()
+        let io = Transport { replies: [[0xaa, 3, 0x11, 0x41], [0xaa, 3, 0x6a, 0xf0], [0xaa, 3, 0xc8, 3]] }
+        for _ in 0..5 {
+            io.replies.push([0xaa, 3, 1, 0x1c])
+            io.replies.push([0xaa, 4, 2, 192, 0])
+            io.replies.push([0xaa, 4, 2, 2, 0])
+            io.replies.push([0xaa, 4, 2, 24, 0])
+        }
+        let _ = power_run(d, mut io, Action { kind: "initialize" }, Options {}, mut state)?
+        assert io.writes.is_empty()
+        let rows = power_run(d, mut io, Action { kind: "status" }, Options {}, mut state)?
+        assert rows.len() == 18
+        assert rows[0] == reading("Temperature", 26.5f64, "°C")
+        assert rows[2] == reading("Firmware version", "A017/40983", "")
+        assert rows[3] == reading("+12V peripherals output voltage", 12.0f64, "V")
+        assert rows[17] == reading("+3.3V combined output power", 24.0f64, "W")
+        assert io.writes.len() == 23
+        assert io.writes[0].len() == 65
+        assert io.writes[0].slice(0, 7) == [0, 0xad, 0, 3, 1, 0x60, 0xfc]
+        assert io.writes[22].slice(0, 10) == [0, 0xad, 0, 4, 4, 0x60, 6, 2, 4, 0x96]
+    }
+}
+
+test "NZXT E-series retries busy and truncated reports at most three times" {
+    provide { Native } {
+        let d = Device { driver: "NzxtEPsu" }
+        let io = Transport { replies: [
+            [0xaa, 4, 0xff, 0, 0], [0xaa, 4, 2, 0], [0xaa, 4, 2, 5, 6],
+            [], [0xaa], [0xaa, 0xff], [0xaa, 3, 0x11, '+'],
+        ] }
+        assert read_pmbus(d, mut io, Options {}, .ReadVout, .Some(4), 2)? == [5, 6]
+        assert io.writes.len() == 3
+        assert io.writes[0].slice(0, 10) == [0, 0xad, 0, 4, 4, 0x60, 6, 2, 4, 0x8b]
+        assert (try NzxtFirmware.read(d, mut io)).is_err()
+        assert io.writes.len() == 6
+        assert (try e_series_run(mut io, Action { kind: "status" })).is_err()
+        assert io.writes.len() == 7
+    }
+}
+
+test "HXi diagnostic reports uptime and modes without changing settings" {
+    provide { Native } {
+        let io = Transport { replies: [
+            [3, 0xd2, 0x13, 0xc6, 0, 0, 0x41], [3, 0xd1, 0x22, 0x47, 0x11, 0],
+            [3, 0xf0, 1], [3, 0xd8, 2],
+        ] }
+        let info = CorsairDiagnostics.read(Device { driver: "CorsairHidPsu" }, mut io, Options {})?
+        assert info.current_uptime == 50707
+        assert info.total_uptime == 13 * 86400 + 9122
+        assert info.fan_control is .Software
+        assert info.ocp is .MultiRail
+        for report in io.writes { assert report[1] == 3 }
+    }
+}
+
+test "HX1000i cold start keeps global telemetry when PAGE selection fails" {
+    provide { Native, std.sys.Host } {
+        let d = Device { driver: "CorsairHidPsu", product_id: 0x1c1e, vendor_id: 0x1b1c }
+        let state: Map<str, str> = Map.new()
+        for page in 0..2u64 {
+            let io = Transport { replies: [
+                [3, 0xfe, 0, 0], [0xfe, 3, 'H', 'X'], [3, 0x88, 115, 0], [3, 0xee, 0x90, 1],
+                [3, 0xd2, 1, 0, 0, 0], [3, 0xd1, 2, 0, 0, 0], [3, 0x8d, 30, 0],
+                [3, 0x8e, 25, 0], [3, 0xf0, 0], [3, 0x90, 0, 0], [3, 0xd8, 2],
+            ] }
+            if page == 1 {
+                io.replies.push([2, 0, 0])
+                io.replies.push([3, 0x8b, 12, 0])
+                io.replies.push([3, 0x8c, 30, 0])
+                io.replies.push([3, 0x96, 0x68, 1])
+            }
+            io.replies.push([2, 0xfe])
+            io.replies.push(if page == 0 { [2, 0xfe] } else { [2, 0, 0] })
+            let rows = power_run(d, mut io, Action { kind: "status" }, Options {}, mut state)?
+            assert rows.len() == 11
+            assert rows[6] == reading("Input voltage", 115.0f64, "V")
+            assert rows[8] == reading("Total power output", 400.0f64, "W")
+            assert rows[9] == reading("Estimated input power", 428.0f64, "W")
+            assert rows[10] == reading("Estimated efficiency", 93.0f64, "%")
+            assert io.writes[0].slice(0, 3) == [0, 3, 0x88]
+            assert io.writes[1].slice(0, 4) == [0, 0xfe, 3, 0]
+            assert io.writes[io.writes.len() - 1].slice(0, 4) == [0, 2, 0, 0]
+            for report in io.writes {
+                assert report.len() == 65
+                assert report[1] == 3 || (report[1] == 2 && report[2] == 0) || (report[1] == 0xfe && report[2] == 3)
+            }
+        }
+    }
+}
+
+test "HX1000i missing optional register preserves validated power totals" {
+    provide { Native } {
+        let io = Transport { replies: [[3, 0x88, 230, 0], [3, 0xee, 140, 0], [3, 0, 0, 0, 0, 0]] }
+        let rows = psu_direct_status(0x1c1e, mut io)?
+        assert rows == [
+            reading("Input voltage", 230.0f64, "V"),
+            reading("Total power output", 140.0f64, "W"),
+            reading("Estimated input power", 152.0f64, "W"),
+            reading("Estimated efficiency", 92.0f64, "%"),
+        ]
+        for report in io.writes { assert report[1] == 3 }
+    }
+}
+
+test "HX1000i rejects stale or truncated readings and only attempts one handshake" {
+    provide { Native } {
+        let cases: Vec<Vec<Vec<u8>>> = [
+            [[3, 0xfe], [0xfe, 3], [3, 0xfe]],
+            [[3, 0xfe], [3, 0x90, 0, 0]],
+            [[3, 0x88, 115, 0], [3, 0xee, 1]],
+            [[3, 0x88, 115, 0], [3, 0x96, 1, 0], [3, 0x96, 1, 0]],
+            [[3, 0x88, 0, 0], [3, 0xee, 140, 0]],
+        ]
+        for replies in move cases {
+            let io = Transport { replies: move replies }
+            assert (try psu_direct_status(0x1c1e, mut io)).is_err()
+            assert io.writes.len() <= 3
+            let handshakes: u64 = 0
+            for report in io.writes {
+                if report[1] == 0xfe { handshakes += 1 }
+            }
+            assert handshakes <= 1
+        }
+    }
+}
+
+test "HX750i reports all three rails and returns to page zero" {
+    // Reports from upstream liquidctl issues #300 and #575.
+    provide { Native } {
+        let io = Transport { replies: [
+            [3, 0x88, 0xcc, 0xf9], [3, 0xee, 0x46, 8],
+            [3, 0xd2, 0x13, 0xc6, 0, 0, 0x41], [3, 0xd1, 0x22, 0x47, 0x11, 0],
+            [3, 0x8d, 0x86, 0xf0], [3, 0x8e, 0x6a, 0xf0], [3, 0xf0, 1],
+            [3, 0x90, 0xc8, 3], [3, 0xd8, 2],
+            [2, 0, 0], [3, 0x8b, 0xff, 0xd2], [3, 0x8c, 0x2b, 0xf0], [3, 0x96, 0x3e, 8],
+            [2, 0, 1], [3, 0x8b, 0x41, 0xd1], [3, 0x8c, 0x1b, 0xe0], [3, 0x96, 0x10, 0xf8],
+            [2, 0, 2], [3, 0x8b, 0xd3, 0xd0], [3, 0x8c, 9, 0xe0], [3, 0x96, 3, 0xf8],
+            [2, 0, 0],
+        ] }
+        let rows = psu_direct_status(0x1c05, mut io)?
+        assert rows.len() == 20
+        assert rows[0] == reading("Current uptime", 50707u32, "s")
+        assert rows[1] == reading("Total uptime", 13u32 * 86400 + 9122, "s")
+        assert rows[2] == reading("VRM temperature", 33.5f64, "°C")
+        assert rows[4] == reading("Fan control mode", "Software", "")
+        assert rows[5] == reading("Fan speed", 968.0f64, "rpm")
+        assert rows[7] == reading("+12V OCP mode", "Multi rail", "")
+        assert rows[9] == reading("+12V output current", 10.75f64, "A")
+        assert rows[13] == reading("+5V output power", 8.0f64, "W")
+        assert rows[16] == reading("+3.3V output power", 1.5f64, "W")
+        assert rows[17] == reading("Total power output", 140.0f64, "W")
+        assert rows[18] == reading("Estimated input power", 153.0f64, "W")
+        assert rows[19] == reading("Estimated efficiency", 92.0f64, "%")
+        assert io.writes[17].slice(0, 4) == [0, 2, 0, 2]
+        assert io.writes[21].slice(0, 4) == [0, 2, 0, 0]
+    }
+}
+
+test "Corsair PSU manual duty has a firmware minimum and writes must echo" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [
+            [0xfe, 3], [2, 0xd8], [2, 0xf0], [2, 0xf0], [2, 0x3b],
+            [3, 0xf0], [2, 0x3b], [2],
+        ] }
+        let _ = psu_run(0x1c05, mut io, Action { kind: "initialize" }, .None, true)?
+        let _ = psu_run(0x1c05, mut io, Action { kind: "fixed", channel: "fan", duty: 20 }, .None, false)?
+        let expected: Vec<Vec<u8>> = [[0xfe, 3, 0], [2, 0xd8, 1], [2, 0xf0, 0], [2, 0xf0, 1], [2, 0x3b, 30]]
+        assert io.writes.len() == expected.len()
+        for i in 0..expected.len() {
+            let report: Vec<u8> = Vec.filled(65, 0)
+            report.copy_from_slice(1, expected[i], 0, 3)
+            assert io.writes[i] == report
+        }
+        for _ in 0..3 { assert (try psu_write(mut io, .MfrSpecificF0, 1)).is_err() }
+    }
+}
+
+test "Power drivers initialize every catalog model and refuse color settings" {
+    provide { Native, std.sys.Host } {
+        let counts: Vec<u64> = [0, 0, 0]
+        let state: Map<str, str> = Map.new()
+        let init = Action { kind: "initialize" }
+        for d in models() {
+            let io = Transport {}
+            match d.driver {
+                "Aquacomputer" => {
+                    counts[0] += 1
+                    io.replies.push([1, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 4, 0])
+                    let info = power_run(d, mut io, init, Options {}, mut state)?
+                    assert info == [reading("Firmware version", 1024u16, ""), reading("Serial number", "00001-00002", "")]
+                    assert io.writes.is_empty()
+                }
+                "CorsairHidPsu" => {
+                    counts[1] += 1
+                    assert estimate_corsair_input_power(d.product_id, 230.0, 140.0)? > 140.0
+                    io.replies = [[0xfe, 3], [2, 0xd8], [2, 0xf0]]
+                    let _ = power_run(d, mut io, init, Options {}, mut state)?
+                    assert io.writes[1].slice(0, 4) == [0, 2, 0xd8, 2]
+                    assert io.writes[2].slice(0, 4) == [0, 2, 0xf0, 0]
+                }
+                "NzxtEPsu" => {
+                    counts[2] += 1
+                    let _ = power_run(d, mut io, init, Options {}, mut state)?
+                    assert io.writes.is_empty()
+                }
+                _ => continue
+            }
+            let before = io.writes.len()
+            assert (try power_run(d, mut io, Action { kind: "color" }, Options {}, mut state)).is_err()
+            assert io.writes.len() == before
+        }
+        assert counts == [5, 12, 3]
+    }
+}
+
+test "HX750i reads kernel sensors without opening the HID bridge" {
+    provide { Native, std.sys.MemFs } {
+        let fixtures: Vec<(str, u64, Vec<u64>)> = [
+            ("in", 0, [230000, 11980, 5016, 3297]),
+            ("temp", 1, [33500, 26500]),
+            ("fan", 1, [968]),
+            ("power", 1, [140000000, 124000000, 8000000, 1500000]),
+            ("curr", 2, [10750, 1688, 562]),
+        ]
+        std.sys.Fs.make_dir_all("hwmon")?
+        for entry in fixtures {
+            let (prefix, start, values) = entry
+            for i in 0..values.len() {
+                std.sys.write_text("hwmon/$prefix${i + start}_input", "${values[i]}")?
+            }
+        }
+        let io = Transport {}
+        let _ = psu_run(0x1c05, mut io, Action { kind: "initialize" }, .Some("hwmon"), true)?
+        let rows = psu_run(0x1c05, mut io, Action { kind: "status" }, .Some("hwmon"), false)?
+        assert io.writes.is_empty()
+        assert rows.len() == 16
+        assert rows[0] == reading("VRM temperature", 33.5f64, "°C")
+        assert rows[5] == reading("+12V output current", 10.75f64, "A")
+        assert rows[12] == reading("+3.3V output power", 1.5f64, "W")
+        assert rows[15] == reading("Estimated efficiency", 92.0f64, "%")
+    }
+}
+
+test "Corsair OCP and fan initialization require direct access with a bound kernel driver" {
+    provide { Native, std.sys.Host } {
+        let d = Device { driver: "CorsairHidPsu", product_id: 0x1c05, hwmon: .Some("hwmon") }
+        let state: Map<str, str> = Map.new()
+        let init = Action { kind: "initialize" }
+        let io = Transport { replies: [[0xfe, 3], [2, 0xd8], [2, 0xf0]] }
+        let _ = power_run(d, mut io, init, Options { single_12v_ocp: true }, mut state)?
+        assert io.writes.is_empty()
+        let options = Options { direct_access: true, single_12v_ocp: true }
+        let _ = power_run(d, mut io, init, options, mut state)?
+        assert io.writes.len() == 3
+        assert io.writes[1].slice(0, 4) == [0, 2, 0xd8, 1]
+        assert io.writes[2].slice(0, 4) == [0, 2, 0xf0, 0]
+    }
+}
+
+test "NZXT E-series rejects a non-linear voltage encoding before reading the rail" {
+    provide { Native } {
+        let io = Transport { replies: [
+            [0xaa, 3, 0x11, 0x41], [0xaa, 3, 0x6a, 0xf0], [0xaa, 3, 0xc8, 3], [0xaa, 3, 1, 0x20],
+        ] }
+        assert (try e_series_run(mut io, Action { kind: "status" })).is_err()
+        assert io.writes.len() == 4
+    }
+}

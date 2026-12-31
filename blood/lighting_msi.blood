@@ -1,0 +1,220 @@
+// Copyright (C) 2021 Andrew Udvare, Aapo Kössi and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn check_coreliquid(d: Device, o: Options) fails { Error } {
+    if d.driver != "MpgCooler" { fail Error { message: "expected an MSI Coreliquid cooler" } }
+    match d.product_id {
+        0xb130 => {},
+        0xca00 | 0xca02 => o.require("experimental_coreliquid_cooler")?,
+        _ => fail Error { message: "unknown Coreliquid cooler" }
+    }
+}
+
+priv fn msi_send(mut io: Transport, cmd: u8, data: [u8]) needs { Native } fails { Error } {
+    // The temperature configuration has one extra byte.
+    let n: u64 = if cmd == 0x41 { 65 } else { 64 }
+    if data.len > n - 2 { fail Error { message: "MSI packet exceeds report size" } }
+    let p = padded([0xd0, cmd], n)?
+    p.copy_from_slice(2, data, 0, data.len)
+    io.clear()?
+    io.write(p)?
+}
+
+priv fn msi_query(mut io: Transport, cmd: u8, minimum: u64) -> Vec<u8> needs { Native } fails { Error } {
+    msi_send(mut io, cmd, [])?
+    let r = io.read_min(64, minimum)?
+    // 0x33 and 0x32 both reply with 0x32.
+    let expected: u8 = if cmd == 0x33 { 0x32 } else { cmd }
+    if r[0] != 0xd0 || r[1] != expected { fail Error { message: "unexpected Coreliquid reply to $cmd" } }
+    move r
+}
+
+priv fn msi_status(mut io: Transport) -> Vec<Reading> needs { Native } fails { Error } {
+    let r = msi_query(mut io, 0x31, 32)?
+    let channels: Vec<str> = ["Fan 1", "Fan 2", "Fan 3", "Water block", "Pump"]
+    let result: Vec<Reading> = []
+    for i in 0..channels.len() {
+        result.push(reading("${channels[i]} speed", le(r, 2 + 2 * i)?, "rpm"))
+        result.push(reading("${channels[i]} duty", le(r, 22 + 2 * i)?, "%"))
+    }
+    move result
+}
+
+pub struct CoreliquidFanConfig {
+    pub mode: u8
+    pub values: Vec<u8> = Vec.filled(7, 0)
+}
+
+pub fn CoreliquidFanConfig.clamp_and_pad(values: Vec<i32>) -> Vec<u8> {
+    let result: Vec<u8> = Vec.filled(7, 0)
+    for i in 0..std.num.min(values.len(), 7) { result[i] = std.num.clamp(values[i], 0, 100).to_u8() }
+    move result
+}
+
+pub fn coreliquid_channels(channel: str) -> Vec<u64> fails { Error } {
+    match channel {
+        "fans" => [0, 1, 2],
+        "fan0" => [0],
+        "fan1" => [1],
+        "fan2" => [2],
+        "waterblock-fan" => [3],
+        "pump" => [4],
+        _ => fail Error { message: "expected fans, fan0, fan1, fan2, waterblock-fan or pump" }
+    }
+}
+
+/// Five records in order from fan0 through fan2, then water block and pump.
+pub fn coreliquid_read_config(mut io: Transport, temperatures: bool) -> Vec<CoreliquidFanConfig> needs { Native } fails { Error } {
+    let bytes = msi_query(mut io, if temperatures { 0x33 } else { 0x32 }, 42)?
+    let records: Vec<CoreliquidFanConfig> = []
+    for i in 0..5u64 {
+        let pos = 2 + i * 8
+        records.push(CoreliquidFanConfig { mode: bytes[pos], values: bytes.slice(pos + 1, pos + 8) })
+    }
+    move records
+}
+
+priv fn msi_encode_config(records: Vec<CoreliquidFanConfig>) -> Vec<u8> fails { Error } {
+    if records.len() != 5 { fail Error { message: "expected five Coreliquid channels" } }
+    let data: Vec<u8> = []
+    for record in records {
+        if record.mode > 5 || record.values.len() != 7 { fail Error { message: "invalid Coreliquid mode or length" } }
+        data.push(record.mode)
+        for value in record.values {
+            if value > 100 { fail Error { message: "invalid Coreliquid value" } }
+            data.push(value)
+        }
+    }
+    move data
+}
+
+pub fn coreliquid_write_config(mut io: Transport, temperatures: bool, records: Vec<CoreliquidFanConfig>) needs { Native } fails { Error } {
+    msi_send(mut io, if temperatures { 0x41 } else { 0x40 }, msi_encode_config(records)?)?
+}
+
+priv fn msi_apply_curves(mut io: Transport, duties: Vec<CoreliquidFanConfig>, temps: Vec<CoreliquidFanConfig>, variable: bool) needs { Native } fails { Error } {
+    // Validate both tables before changing either.
+    let duty_table = msi_encode_config(duties)?
+    let temp_table = msi_encode_config(temps)?
+    msi_send(mut io, 0x40, duty_table)?
+    msi_send(mut io, 0x41, temp_table)?
+    // No onboard control temperature. Start at 100 °C until a service sends updates.
+    if variable { coreliquid_cpu_status(mut io, 0, 100)? }
+}
+
+priv fn msi_preset(name: str) -> u8 fails { Error } {
+    match name {
+        "silent" => 0,
+        "balance" | "balanced" => 1,
+        "game" => 2,
+        "default" => 4,
+        "smart" => 5,
+        _ => fail Error { message: "invalid Coreliquid pump mode $name" }
+    }
+}
+
+/// One profile for an individual channel or the entire radiator.
+pub enum CoreliquidProfile {
+    Silent, Balanced, Game, Default, Smart, Fixed(u8), Custom(Vec<Point>)
+}
+
+pub struct CoreliquidAssignment {
+    pub channel: str
+    pub profile: CoreliquidProfile
+}
+
+/// The last assignment wins for each channel. Send ongoing CPU temperature
+/// updates when using variable profiles. The controller has no onboard sensor.
+pub fn set_coreliquid_profiles(mut io: Transport, updates: Vec<CoreliquidAssignment>) needs { Native } fails { Error } {
+    if updates.is_empty() { fail Error { message: "missing Coreliquid profile assignments" } }
+    let duties = coreliquid_read_config(mut io, false)?
+    let temps = coreliquid_read_config(mut io, true)?
+    let variable = false
+    for update in updates {
+        let slots = coreliquid_channels(update.channel)?
+        let speeds: Vec<u8> = Vec.filled(7, 0)
+        let thresholds: Vec<u8> = Vec.filled(7, 0)
+        let mode: u8 = match update.profile {
+            .Fixed(duty) => {
+                if duty > 100 { fail Error { message: "duty must be between 0 and 100%" } }
+                speeds = Vec.filled(7, duty)
+                3
+            },
+            .Custom(points) => {
+                if points.is_empty() || points.len() > 7 { fail Error { message: "expected 1 to 7 temperature and duty pairs" } }
+                for j in 0..points.len() {
+                    let point = points[j]
+                    if point.duty > 100 { fail Error { message: "duty must be between 0 and 100%" } }
+                    thresholds[j] = std.num.min(point.temp, 100)
+                    speeds[j] = point.duty.to_u8()
+                }
+                variable = true
+                3
+            },
+            .Silent => 0,
+            .Balanced => 1,
+            .Game => 2,
+            .Default => 4,
+            .Smart => 5
+        }
+        if mode != 3 { variable = true }
+        for i in slots {
+            duties[i] = CoreliquidFanConfig { mode, values: speeds.clone() }
+            temps[i] = CoreliquidFanConfig { mode, values: thresholds.clone() }
+        }
+    }
+    msi_apply_curves(mut io, duties, temps, variable)?
+}
+
+pub fn coreliquid_switch_mode(mut io: Transport, name: str) needs { Native } fails { Error } {
+    let mode = msi_preset(name)?
+    let table = Vec.filled(5, CoreliquidFanConfig { mode })
+    msi_apply_curves(mut io, table, table, true)?
+}
+
+priv fn msi_initialize(d: Device, mut io: Transport, o: Options, mut state: Map<str, str>) -> Vec<Reading> needs { Native } fails { Error } {
+    let name = o.pump_mode ?? "balanced"
+    if name == "balanced" { name = "balance" }
+    let mode = msi_preset(name)?
+    let direction = o.orientation ?? 0
+    if direction > 3 { fail Error { message: "invalid display orientation" } }
+    let _ = coreliquid_read_config(mut io, false)?
+    let _ = coreliquid_read_config(mut io, true)?
+    let aprom = coreliquid_firmware(mut io, false)?
+    let ldrom = coreliquid_firmware(mut io, true)?
+    let display = coreliquid_display_version(mut io)?
+    coreliquid_brightness(mut io, 100, direction)?
+    coreliquid_switch_mode(mut io, name)?
+    save(mut state, "pump_mode", mode)
+    save(mut state, "direction", direction)
+    return [
+        reading("Display firmware version", display, ""),
+        reading("APROM firmware version", aprom.number(), ""),
+        reading("LDROM firmware version", ldrom.number(), ""),
+        reading("Serial number", d.serial_number, ""),
+        reading("Pump mode", name, "")
+    ]
+}
+
+priv fn msi_run(d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>) -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    check_coreliquid(d, o)?
+    match a.kind {
+        "initialize" => return msi_initialize(d, mut io, o, mut state)?,
+        "status" => return msi_status(mut io)?,
+        "fixed" | "profile" => {
+            let profile: CoreliquidProfile = if a.kind == "fixed" { .Fixed(a.duty) } else { .Custom(a.points.clone()) }
+            set_coreliquid_profiles(mut io, [CoreliquidAssignment { channel: a.channel.clone(), profile: move profile }])?
+        },
+        "color" => {
+            if a.channel != "sync" { fail Error { message: "expected sync lighting channel" } }
+            msi_color(mut io, a.mode, a.colors, o)?
+        },
+        "screen" => {
+            if std.text.ascii_lower_str(a.channel) != "lcd" { fail Error { message: "expected lcd display channel" } }
+            coreliquid_screen(mut io, a.mode, a.value ?? "")?
+        },
+        _ => fail Error { message: "Coreliquid only supports duty-based profiles" }
+    }
+    []
+}

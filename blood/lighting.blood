@@ -1,0 +1,134 @@
+// Copyright CaseySJ, Jonas Malaco and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn lighting_run(d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>) -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    match d.driver {
+        "RgbFusion2" => fusion_run(mut io, a, o)?,
+        "GA2LCD" => ga2_run(mut io, a, o)?,
+        "LianLiUni" => uni_run(d.product_id, mut io, a)?,
+        "MpgCooler" => msi_run(d, mut io, a, o, mut state)?,
+        _ => fail Error { message: "unknown lighting controller" }
+    }
+}
+
+priv fn lighting_channel(name: str, prefix: str, limit: u8) -> u8 fails { Error } {
+    if name.starts_with(prefix) {
+        let n = std.num.parse_u64(name[prefix.len()..name.len()]) ?? 0
+        if n > 0 && n <= limit.to_u64() { return n.to_u8() }
+    }
+    fail Error { message: "expected ${prefix}1 through $prefix$limit" }
+}
+
+priv fn lighting_index(names: Vec<str>, name: str) -> u64 fails { Error } {
+    let i = names.index_of(name) ?? names.len()
+    if i == names.len() { fail Error { message: "invalid lighting option $name" } }
+    i
+}
+
+priv fn lighting_speed(speed: str, fast: bool) -> u64 fails { Error } {
+    if fast && speed == "ludicrous" { return 5 }
+    lighting_index(["slowest", "slower", "normal", "faster", "fastest"], speed)?
+}
+
+priv fn lighting_ascii(data: [u8], strict: bool) -> str fails { Error } {
+    let s = std.bytes.Bytes.new()
+    for c in data {
+        if c == 0 { return s.to_str() ?? "" }
+        if c < 128 { s.push_byte(c) }
+        else if strict { s.push_str("�") }
+    }
+    if strict { fail Error { message: "unterminated controller name" } }
+    s.to_str() ?? ""
+}
+
+priv fn fusion_apply(mut io: Transport) needs { Native } fails { Error } {
+    io.send_feature(padded([0xcc, 0x28, 0xff], 64)?)?
+}
+
+pub fn reset_fusion_channels(mut io: Transport) needs { Native } fails { Error } {
+    for i in 0..8u64 {
+        io.send_feature(padded([0xcc, 0x20 + i.to_u8()], 64)?)?
+    }
+    fusion_apply(mut io)?
+}
+
+priv fn fusion_effect(mode: str, colors: Vec<Vec<u8>>, speed: str) -> Vec<u8> fails { Error } {
+    let p = padded([0xcc], 64)?
+    p[12] = 90
+    let times: Vec<u16> = [0, 0, 0]
+    match mode {
+        "off" => { p[11] = 1; p[12] = 0 },
+        "fixed" => p[11] = 1,
+        "pulse" => {
+            let i = lighting_speed(speed, true)?
+            let pulses: Vec<u16> = [1600, 1400, 1200, 1000, 900, 800]
+            let gaps: Vec<u16> = [800, 700, 500, 500, 450, 400]
+            times = [pulses[i], pulses[i], gaps[i]]
+            p[11] = 2
+            p[31] = 1
+        },
+        "flash" | "double-flash" => {
+            let i = lighting_speed(speed.trim_end(), true)?
+            let delays: Vec<u16> = [2600, 2400, 2192, 2000, 1800, 1600, 1400]
+            let double = mode == "double-flash"
+            times = [100, 100, delays[if double { i } else { i + 1 }]]
+            p[11] = 3
+            p[12] = 100
+            p[31] = 1
+            p[32] = if double { 2 } else { 1 }
+        },
+        "color-cycle" => {
+            let table: Vec<Vec<u16>> = [[1400, 1200, 0], [1150, 1050, 0], [850, 750, 0], [760, 660, 0], [550, 450, 0], [460, 360, 0]]
+            times = table[lighting_speed(speed, true)?].clone()
+            p[11] = 4
+            p[12] = 100
+            p[30] = 7
+        },
+        _ => fail Error { message: "invalid RGB Fusion 2 mode $mode" }
+    }
+    if mode != "off" && mode != "color-cycle" {
+        if colors.is_empty() || colors[0].len() != 3 { fail Error { message: "expected one RGB color" } }
+        for j in 0..3u64 { p[14 + j] = colors[0][2 - j] }
+    }
+    for j in 0..3u64 { p.put_u16_le(22 + 2 * j, times[j]) }
+    move p
+}
+
+priv fn fusion_run(mut io: Transport, a: Action, o: Options) -> Vec<Reading> needs { Native } fails { Error } {
+    match a.kind {
+        "initialize" => {
+            io.send_feature(padded([0xcc, 0x60], 64)?)?
+            let data = io.feature(0xcc, 64)?
+            // Some 8297 controllers return zero for the requested report ID.
+            if data.len() < 13 || (data[0] != 0 && data[0] != 0xcc) || data[1] != 1 {
+                fail Error { message: "invalid RGB Fusion 2 response" }
+            }
+            let name = lighting_ascii(data.slice(12, data.len()), true)?
+            let firmware = "${data[4]}.${data[5]}.${data[6]}.${data[7]}"
+            return [reading("Hardware name", name, ""), reading("Firmware version", firmware, "")]
+        },
+        "status" => {},
+        "color" => {
+            let sync = a.channel == "sync"
+            if sync && a.mode == "reset" {
+                reset_fusion_channels(mut io)?
+                return []
+            }
+            let n: u8 = if sync { 0 } else { lighting_channel(a.channel, "led", 8)? }
+            let packet = fusion_effect(a.mode, a.colors, o.effect_speed())?
+            let used: u64 = if a.mode == "off" || a.mode == "color-cycle" { 0 } else { 1 }
+            if a.colors.len() > used { warn("Ignoring ${a.colors.len() - used} extra color(s) for ${a.mode}") }
+            for i in 0..8u64 {
+                if sync || i + 1 == n.to_u64() {
+                    packet[1] = 0x20 + i.to_u8()
+                    packet[2] = (1u64 << i).to_u8()
+                    io.send_feature(packet)?
+                }
+            }
+            fusion_apply(mut io)?
+        },
+        _ => fail Error { message: "RGB Fusion 2 only supports lighting" }
+    }
+    []
+}

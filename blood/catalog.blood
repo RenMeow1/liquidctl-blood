@@ -1,0 +1,132 @@
+// USB IDs and descriptions from liquidctl 292dc56.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn usb_model(vid: u16, pid: u16, name: str, driver: str) -> Device {
+    Device {
+        vendor_id: vid, product_id: pid, description: name.clone(),
+        driver: driver.clone(), experimental: name.contains("(experimental)")
+    }
+}
+
+pub fn models() -> Vec<Device> {
+    [
+        usb_model(0x0c70, 0xf00e, "Aquacomputer D5 Next", "Aquacomputer"),
+        usb_model(0x0c70, 0xf00a, "Aquacomputer Farbwerk", "Aquacomputer"),
+        usb_model(0x0c70, 0xf010, "Aquacomputer Farbwerk 360", "Aquacomputer"),
+        usb_model(0x0c70, 0xf011, "Aquacomputer Octo", "Aquacomputer"),
+        usb_model(0x0c70, 0xf00d, "Aquacomputer Quadro", "Aquacomputer"),
+        usb_model(0x2433, 0xb200, "Asetek 690LC (assuming EVGA CLC)", "Modern690Lc"),
+        usb_model(0x2433, 0xb200, "Asetek 690LC (assuming NZXT Kraken X)", "Legacy690Lc"),
+        usb_model(0x1b1c, 0x0c02, "Corsair Hydro H80i GT", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c03, "Corsair Hydro H100i GTX", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c07, "Corsair Hydro H110i GTX", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c08, "Corsair Hydro H80i v2", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c09, "Corsair Hydro H100i v2", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c0a, "Corsair Hydro H115i", "Hydro690Lc"),
+        usb_model(0x1b1c, 0x0c12, "Corsair Hydro H150i Pro", "HydroPro"),
+        usb_model(0x1b1c, 0x0c13, "Corsair Hydro H115i Pro", "HydroPro"),
+        usb_model(0x1b1c, 0x0c15, "Corsair Hydro H100i Pro", "HydroPro"),
+        usb_model(0x0b05, 0x1988, "ASUS Ryujin II 360", "AsusRyujin"),
+        usb_model(0x0b05, 0x1bcb, "ASUS Ryujin III Extreme", "AsusRyujin"),
+        usb_model(0x0b05, 0x1aa2, "ASUS Ryujin III 360", "AsusRyujin"),
+        usb_model(0x0b05, 0x1ade, "ASUS Ryujin III EVA", "AsusRyujin"),
+        usb_model(0x0b05, 0x1ada, "ASUS Ryujin III White", "AsusRyujin"),
+        usb_model(0x0b05, 0x1887, "ASUS Ryuo I 240", "AsusRyuo"),
+        usb_model(0x0b05, 0x19af, "ASUS Aura LED Controller", "AuraLed"),
+        usb_model(0x0b05, 0x1939, "ASUS Aura LED Controller", "AuraLed"),
+        usb_model(0x0b05, 0x18f3, "ASUS Aura LED Controller", "AuraLed"),
+        usb_model(0x1b1c, 0x0c1c, "Corsair Commander Core (broken)", "CommanderCore"),
+        usb_model(0x1b1c, 0x0c2a, "Corsair Commander Core XT (broken)", "CommanderCore"),
+        usb_model(0x1b1c, 0x0c32, "Corsair Commander ST (broken)", "CommanderCore"),
+        usb_model(0x1b1c, 0x0c10, "Corsair Commander Pro", "CommanderPro"),
+        usb_model(0x1b1c, 0x0c0b, "Corsair Lighting Node Pro", "CommanderPro"),
+        usb_model(0x1b1c, 0x0c1a, "Corsair Lighting Node Core", "CommanderPro"),
+        usb_model(0x1b1c, 0x1d00, "Corsair Obsidian 1000D", "CommanderPro"),
+        usb_model(0x1e71, 0x2022, "NZXT Control Hub", "ControlHub"),
+        usb_model(0x1b1c, 0x0c04, "Corsair H110i GT", "Coolit"),
+        usb_model(0x1b1c, 0x1c05, "Corsair HX750i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c06, "Corsair HX850i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c07, "Corsair HX1000i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c08, "Corsair HX1200i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c23, "Corsair HX1200i ATX 3.1", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c27, "Corsair HX1200i ATX 3.1 #2", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c0a, "Corsair RM650i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c0b, "Corsair RM750i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c0c, "Corsair RM850i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c0d, "Corsair RM1000i", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c1e, "Corsair HX1000i (2022)", "CorsairHidPsu"),
+        usb_model(0x1b1c, 0x1c1f, "Corsair HX1500i", "CorsairHidPsu"),
+        usb_model(0x0416, 0x7395, "Lian Li GA II LCD", "GA2LCD"),
+        usb_model(0x1b1c, 0x0c18, "Corsair Hydro H100i Platinum", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c19, "Corsair Hydro H100i Platinum SE", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c17, "Corsair Hydro H115i Platinum", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c29, "Corsair Hydro H60i Pro XT", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c20, "Corsair Hydro H100i Pro XT", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c21, "Corsair Hydro H115i Pro XT", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c22, "Corsair Hydro H150i Pro XT", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c35, "Corsair iCUE H100i Elite RGB", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c36, "Corsair iCUE H115i Elite RGB", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c37, "Corsair iCUE H150i Elite RGB", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c40, "Corsair iCUE H100i Elite RGB (White)", "HydroPlatinum"),
+        usb_model(0x1b1c, 0x0c41, "Corsair iCUE H150i Elite RGB (White)", "HydroPlatinum"),
+        usb_model(0x1e71, 0x170e, "NZXT Kraken X (X42, X52, X62 or X72)", "Kraken2"),
+        usb_model(0x1e71, 0x1715, "NZXT Kraken M22", "Kraken2"),
+        usb_model(0x1e71, 0x2007, "NZXT Kraken X (X53, X63 or X73)", "KrakenX3"),
+        usb_model(0x1e71, 0x2014, "NZXT Kraken X (X53, X63 or X73)", "KrakenX3"),
+        usb_model(0x1e71, 0x3008, "NZXT Kraken Z (Z53, Z63 or Z73)", "KrakenZ3"),
+        usb_model(0x1e71, 0x300c, "NZXT Kraken 2023 Elite (broken)", "KrakenZ3"),
+        usb_model(0x1e71, 0x300e, "NZXT Kraken 2023", "KrakenZ3"),
+        usb_model(0x1e71, 0x3012, "NZXT Kraken 2024 Elite RGB", "KrakenZ3"),
+        usb_model(0x1e71, 0x3014, "NZXT Kraken 2024 Plus", "KrakenZ3"),
+        usb_model(0x0cf2, 0x7750, "Lian Li Uni SL", "LianLiUni"),
+        usb_model(0x0cf2, 0xa100, "Lian Li Uni SL", "LianLiUni"),
+        usb_model(0x0cf2, 0xa101, "Lian Li Uni AL", "LianLiUni"),
+        usb_model(0x0cf2, 0xa102, "Lian Li Uni SL-Infinity", "LianLiUni"),
+        usb_model(0x0cf2, 0xa103, "Lian Li Uni SL V2", "LianLiUni"),
+        usb_model(0x0cf2, 0xa104, "Lian Li Uni AL V2", "LianLiUni"),
+        usb_model(0x0cf2, 0xa105, "Lian Li Uni SL V2", "LianLiUni"),
+        usb_model(0x0db0, 0xb130, "MSI MPG Coreliquid K360", "MpgCooler"),
+        usb_model(0x0db0, 0xca00, "Suspected MSI MPG Coreliquid", "MpgCooler"),
+        usb_model(0x0db0, 0xca02, "Suspected MSI MPG Coreliquid", "MpgCooler"),
+        usb_model(0x7793, 0x5911, "NZXT E500", "NzxtEPsu"),
+        usb_model(0x7793, 0x5912, "NZXT E650", "NzxtEPsu"),
+        usb_model(0x7793, 0x2500, "NZXT E850", "NzxtEPsu"),
+        usb_model(0x048d, 0x5702, "Gigabyte RGB Fusion 2.0 5702 Controller", "RgbFusion2"),
+        usb_model(0x048d, 0x8297, "Gigabyte RGB Fusion 2.0 8297 Controller", "RgbFusion2"),
+        usb_model(0x1e71, 0x1714, "NZXT Smart Device (V1)", "SmartDevice"),
+        usb_model(0x1e71, 0x1711, "NZXT Grid+ V3", "SmartDevice"),
+        usb_model(0x1e71, 0x2006, "NZXT Smart Device V2", "SmartDevice2"),
+        usb_model(0x1e71, 0x200d, "NZXT Smart Device V2", "SmartDevice2"),
+        usb_model(0x1e71, 0x200f, "NZXT Smart Device V2", "SmartDevice2"),
+        usb_model(0x1e71, 0x2001, "NZXT HUE 2", "SmartDevice2"),
+        usb_model(0x1e71, 0x2002, "NZXT HUE 2 Ambient", "SmartDevice2"),
+        usb_model(0x1e71, 0x2009, "NZXT RGB & Fan Controller", "SmartDevice2"),
+        usb_model(0x1e71, 0x200e, "NZXT RGB & Fan Controller", "SmartDevice2"),
+        usb_model(0x1e71, 0x2010, "NZXT RGB & Fan Controller", "SmartDevice2"),
+        usb_model(0x1e71, 0x2011, "NZXT RGB & Fan Controller (3+6 channels)", "SmartDevice2"),
+        usb_model(0x1e71, 0x2019, "NZXT RGB & Fan Controller (3+6 channels)", "SmartDevice2"),
+        usb_model(0x1e71, 0x201f, "NZXT RGB & Fan Controller (3+6 channels)", "SmartDevice2"),
+        usb_model(0x1e71, 0x2020, "NZXT RGB & Fan Controller (3+6 channels)", "SmartDevice2"),
+        usb_model(0x1e71, 0x2015, "NZXT H1 V2", "H1V2"),
+        usb_model(0x1e71, 0x2012, "NZXT 2023 RGB Controller", "Nzxt2023RgbController"),
+        usb_model(0x1e71, 0x2021, "NZXT 2023 RGB Controller", "Nzxt2023RgbController"),
+    ]
+}
+
+pub fn Device.is_bulk(d: Device) -> bool {
+    match d.driver {
+        "Legacy690Lc" | "Modern690Lc" | "Hydro690Lc" | "HydroPro" => true,
+        _ => false
+    }
+}
+
+pub fn model(vid: u16, pid: u16, legacy: bool) -> Option<Device> {
+    for m in models() {
+        if m.vendor_id == vid && m.product_id == pid {
+            if m.is_bulk() && (m.driver == "Legacy690Lc") != legacy { continue }
+            return .Some(m.clone())
+        }
+    }
+    .None
+}

@@ -1,0 +1,104 @@
+// SMBus diagnostics via the Linux i2c-dev API.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub extern service I2cHost {
+    fn open(number: u32, address: u8) -> i32 = "lr_i2c_open"
+    fn close(fd: i32) = "lr_i2c_close"
+    fn transfer(fd: i32, rw: u8, command: u8, size: u8, mut data: [u8]) -> i32 = "lr_i2c_xfer"
+}
+
+/// Abstract the Linux ioctl boundary for hardware-free tests.
+pub service I2c {
+    fn entries() -> Vec<std.sys.DirEntry> fails { Error }
+    fn open(number: u32, address: u8) -> i32
+    fn close(fd: i32)
+    fn transfer(fd: i32, rw: u8, command: u8, size: u8, mut data: [u8]) -> i32
+}
+
+pub layer I2c.Live = { std.os.Libc, I2c.System }
+
+priv layer I2c.System: I2c needs { I2cHost, std.os.Libc } {
+    // Keep sysfs order for global --device indices. Fs.list sorts lexically.
+    fn entries() -> Vec<std.sys.DirEntry> fails { Error } {
+        if !std.os.linux() { return [] }
+        let dir = std.os.DirFd.open_dir(SMBUS_ROOT) catch {
+            std.os.Errno { code } if code == std.os.ENOENT => return []
+            e => fail Error { message: "opening $SMBUS_ROOT: ${e.message()}" }
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        dir.list_dir() ?? fail Error { message: "cannot list adapters in $SMBUS_ROOT" }
+    }
+
+    fn open(number: u32, address: u8) -> i32 { I2cHost.open(number, address) }
+    fn close(fd: i32) { I2cHost.close(fd) }
+    fn transfer(fd: i32, rw: u8, command: u8, size: u8, mut data: [u8]) -> i32 {
+        I2cHost.transfer(fd, rw, command, size, mut data)
+    }
+}
+
+/// An open address on one bus. Use defer SmbusConnection.close(move io).
+pub linear struct SmbusConnection {
+    priv fd: i32
+    priv writable: bool
+}
+
+pub fn SmbusConnection.close(move io: SmbusConnection) needs { I2c } {
+    I2c.close(io.fd)
+    let SmbusConnection { .. } = move io
+}
+
+priv fn smbus_transfer(io: SmbusConnection, rw: u8, cmd: u8, size: u8, mut data: Vec<u8>) -> u64 needs { I2c } fails { Error } {
+    if rw == 0 && !io.writable { fail Error { message: "raw SMBus writes require smbus_write" } }
+    let n = I2c.transfer(io.fd, rw, cmd, size, mut data)
+    if n < 0 { fail Error { message: "SMBus transfer at register $cmd failed (errno ${-n})" } }
+    if n.to_u64() > data.len() { fail Error { message: "oversized SMBus reply" } }
+    n.to_u64()
+}
+
+pub fn SmbusConnection.read_byte(mut io: SmbusConnection) -> u8 needs { I2c } fails { Error } {
+    let data: Vec<u8> = [0]
+    let _ = smbus_transfer(io, 1, 0, 1, mut data)?
+    data[0]
+}
+
+pub fn SmbusConnection.read_byte_data(mut io: SmbusConnection, reg: u8) -> u8 needs { I2c } fails { Error } {
+    let data: Vec<u8> = [0]
+    let _ = smbus_transfer(io, 1, reg, 2, mut data)?
+    data[0]
+}
+
+/// SMBus words are little-endian.
+pub fn SmbusConnection.read_word_data(mut io: SmbusConnection, reg: u8) -> u16 needs { I2c } fails { Error } {
+    let data: Vec<u8> = [0, 0]
+    let _ = smbus_transfer(io, 1, reg, 3, mut data)?
+    std.bytes.load_u16_le(data, 0)
+}
+
+/// Return the data bytes without the length prefix.
+pub fn SmbusConnection.read_block_data(mut io: SmbusConnection, reg: u8) -> Vec<u8> needs { I2c } fails { Error } {
+    let data: Vec<u8> = Vec.filled(32, 0)
+    let n = smbus_transfer(io, 1, reg, 5, mut data)?
+    data.slice(0, n)
+}
+
+pub fn SmbusConnection.write_byte(mut io: SmbusConnection, value: u8) needs { I2c } fails { Error } {
+    let data: Vec<u8> = [0]
+    let _ = smbus_transfer(io, 0, value, 1, mut data)?
+}
+
+pub fn SmbusConnection.write_byte_data(mut io: SmbusConnection, reg: u8, value: u8) needs { I2c } fails { Error } {
+    let data: Vec<u8> = [value]
+    let _ = smbus_transfer(io, 0, reg, 2, mut data)?
+}
+
+pub fn SmbusConnection.write_word_data(mut io: SmbusConnection, reg: u8, value: u16) needs { I2c } fails { Error } {
+    let data: Vec<u8> = [(value & 255).to_u8(), (value >> 8).to_u8()]
+    let _ = smbus_transfer(io, 0, reg, 3, mut data)?
+}
+
+pub fn SmbusConnection.write_block_data(mut io: SmbusConnection, reg: u8, bytes: [u8]) needs { I2c } fails { Error } {
+    if bytes.len() == 0 || bytes.len() > 32 { fail Error { message: "expected 1 to 32 bytes" } }
+    let data = bytes.to_vec()
+    let _ = smbus_transfer(io, 0, reg, 5, mut data)?
+}

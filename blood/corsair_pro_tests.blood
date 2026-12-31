@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn commander_init_replies(mut io: Transport, change: bool) fails { Error } {
+    let packets: Vec<Vec<u8>> = [[0, 0, 9, 212], [0, 0, 5], [0, 1, 1, 0, 1], [0, 1, 1, 2, 0, 0, 0]]
+    for i in 0..packets.len() {
+        if i == 3 && change { io.replies.push(Vec.zeroed_u8(16)) }
+        io.replies.push(padded(packets[i], 16)?)
+    }
+}
+
+test "Commander Pro hwmon matches captured HID sensor readings" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("hwmon")?
+        let names: Vec<str> = [
+            "temp1_input", "temp2_input", "temp4_input", "fan1_input", "fan2_input", "fan3_input",
+            "fan1_label", "fan2_label", "fan3_label", "in0_input", "in1_input", "in2_input",
+        ]
+        let values: Vec<str> = [
+            "26910", "29220", "25740", "940", "939", "987",
+            "fan1 3pin", "fan2 3pin", "fan3 4pin", "12066", "4965", "3359",
+        ]
+        for i in 0..names.len() { std.sys.write_text("hwmon/${names[i]}", "${values[i]}\n")? }
+        let d = Device { driver: "CommanderPro", product_id: 0xc10, hwmon: .Some("hwmon") }
+        for direct in [false, true] {
+            let o = Options { direct_access: direct }
+            let io = Transport {}
+            if direct {
+                commander_init_replies(mut io, false)?
+                let words: Vec<u16> = [0xa83, 0xb6a, 0xa0e, 0x3ac, 0x3ab, 0x3db, 0x2f22, 0x1365, 0xd1f]
+                for value in words {
+                    let packet = Vec.zeroed_u8(16)
+                    packet.put_u16_be(1, value)
+                    io.replies.push(move packet)
+                }
+            }
+            let state: Map<str, str> = Map.new()
+            let init = corsair_pro(d, mut io, Action { kind: "initialize" }, o, mut state)?
+            if direct {
+                assert init.len() == 12
+                assert init[0] == reading("Firmware version", "0.9.212", "")
+                assert init[1] == reading("Bootloader version", "0.5", "")
+            } else {
+                assert init.len() == 10
+            }
+            assert init[init.len() - 4] == reading("Fan 3 control mode", "PWM", "")
+            assert init[init.len() - 1].value == .Null
+            let out = corsair_pro(d, mut io, Action { kind: "status" }, o, mut state)?
+            assert out == [
+                reading("Temperature 1", 26.91f64, "°C"),
+                reading("Temperature 2", 29.22f64, "°C"),
+                reading("Temperature 4", 25.74f64, "°C"),
+                reading("Fan 1 speed", 940u16, "rpm"),
+                reading("Fan 2 speed", 939u16, "rpm"),
+                reading("Fan 3 speed", 987u16, "rpm"),
+                reading("+12V rail", 12.066f64, "V"),
+                reading("+5V rail", 4.965f64, "V"),
+                reading("+3.3V rail", 3.359f64, "V"),
+            ]
+            if direct {
+                assert io.writes.len() == 13
+                assert io.writes[6].slice(0, 3) == [0, 0x11, 3]
+            } else { assert io.writes.is_empty() }
+        }
+    }
+}
+
+test "Commander Pro diagnostics bypass mode cache and respect direct access" {
+    provide { Native, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("hwmon")?
+        std.sys.write_text("hwmon/temp3_input", "23450\n")?
+        std.sys.write_text("hwmon/fan6_input", "1111\n")?
+        let d = Device { driver: "CommanderPro", product_id: 0xc10, hwmon: .Some("hwmon") }
+        let io = Transport {}
+        let o = Options {}
+        assert corsair_pro_diagnose(d, mut io, .Temperature(3), o)? == reading("Temperature 3", 23.45f64, "°C")
+        assert corsair_pro_diagnose(d, mut io, .FanSpeed(6), o)? == reading("Fan 6 speed", 1111u16, "rpm")
+        assert (try corsair_pro_diagnose(d, mut io, .Firmware, o)).is_err()
+        assert io.writes.is_empty()
+        o.direct_access = true
+        let packets: Vec<Vec<u8>> = [[0, 10, 131], [0, 3, 172], [0, 0, 9, 212], [0, 0, 5]]
+        for data in packets { io.replies.push(padded(data, 16)?) }
+        assert corsair_pro_diagnose(d, mut io, .Temperature(3), o)? == reading("Temperature 3", 26.91f64, "°C")
+        assert corsair_pro_diagnose(d, mut io, .FanSpeed(6), o)? == reading("Fan 6 speed", 940u16, "rpm")
+        assert corsair_pro_diagnose(d, mut io, .Firmware, o)? == reading("Firmware version", "0.9.212", "")
+        assert corsair_pro_diagnose(d, mut io, .Bootloader, o)? == reading("Bootloader version", "0.5", "")
+        assert io.writes[0].slice(0, 3) == [0, 0x11, 2]
+        assert io.writes[1].slice(0, 3) == [0, 0x21, 5]
+    }
+}
+
+test "Unsupported Corsair diagnostics and out-of-range ports do no IO" {
+    provide { Native, std.sys.MemFs } {
+        let io = Transport {}
+        let state: Map<str, str> = Map.new()
+        let d = Device { driver: "CommanderPro", product_id: 0xc10 }
+        let cases: Vec<CorsairDiagnostic> = [.FanSpeed(0), .FanSpeed(7), .Temperature(0), .Temperature(5)]
+        for q in cases { assert (try corsair_diagnose_with(d, mut io, q, Options {}, mut state)).is_err() }
+        d.product_id = 0xc1a
+        assert (try corsair_diagnose_with(d, mut io, .Temperature(1), Options {}, mut state)).is_err()
+        d.product_id = 0xc0b
+        assert (try corsair_diagnose_with(d, mut io, .FanSpeed(1), Options {}, mut state)).is_err()
+        d.driver = "CommanderCore"
+        assert (try corsair_diagnose_with(d, mut io, .MaximumFanSpeed, Options {}, mut state)).is_err()
+        d.driver = "HydroPlatinum"
+        assert (try corsair_diagnose_with(d, mut io, .Bootloader, Options {}, mut state)).is_err()
+        d.driver = "Coolit"
+        assert (try corsair_diagnose_with(d, mut io, .Speeds, Options {}, mut state)).is_err()
+        assert io.writes.is_empty()
+    }
+}
+
+test "Commander Pro configured fan selection and big-endian RPM profile" {
+    provide { Native, std.sys.MemFs } {
+        let d = Device { driver: "CommanderPro", product_id: 0xc10 }
+        let io = Transport {}
+        commander_init_replies(mut io, true)?
+        io.replies.append_move(Vec.filled(4, Vec.zeroed_u8(16)))
+        let state: Map<str, str> = Map.new()
+        let o = Options {}
+        o.fan_mode.insert(3, "pwm")
+        let _ = corsair_pro(d, mut io, Action { kind: "initialize" }, o, mut state)?
+        assert io.writes[3].slice(0, 5) == [0, 0x28, 2, 2, 2]
+        let _ = corsair_pro(d, mut io, Action { kind: "fixed", channel: "sync", duty: 42 }, o, mut state)?
+        assert io.writes.len() == 8
+        assert io.writes[7].slice(0, 4) == [0, 0x23, 2, 42]
+        let curve = Action { kind: "rpm", channel: "fan3", points: [Point { temp: 10, duty: 500 }, Point { temp: 20, duty: 1000 }] }
+        o.temperature_sensor = .Some(3)
+        assert (try corsair_pro(d, mut io, curve, o, mut state)).is_err()
+        assert io.writes.len() == 8
+        o.temperature_sensor = .Some(2)
+        let _ = corsair_pro(d, mut io, curve, o, mut state)?
+        assert io.writes[8].slice(0, 10) == [0, 0x25, 2, 1, 3, 0xe8, 7, 0xd0, 0x17, 0x70]
+        assert io.writes[8].slice(16, 22) == [1, 0xf4, 3, 0xe8, 0x13, 0x88]
+    }
+}
+
+test "Commander Pro critical temperature, point count and RPM ceiling" {
+    provide { Native } {
+        let ports = CommanderPorts { sensors: [1, 1, 1, 1], modes: [2, 2, 2, 2, 2, 2] }
+        let o = Options {}
+        let points: Vec<Point> = []
+        for i in 0..6u8 { points.push(Point { temp: 10 + i * 8, duty: 400 + i.to_u16() * 100 }) }
+        assert (try commander_profile(ports, points, o)).is_err()
+        points = [Point { temp: 10, duty: 400 }, Point { temp: 70, duty: 2000 }]
+        let normal = commander_profile(ports, points, o)?
+        assert be(normal, 4)? == 6000
+        assert be(normal, 16)? == 5000
+        o.unsafe_features.push("high_temperature")
+        let extended = commander_profile(ports, points, o)?
+        assert be(extended, 4)? == 7000
+        assert be(extended, 6)? == 10000
+        assert be(extended, 16)? == 2000
+    }
+}
+
+test "Commander Pro lighting modes and LED bounds" {
+    provide { Native } {
+        let d = Device { product_id: 0xc10 }
+        let o = Options { speed: .Some("fast"), start_led: .Some(260), maximum_leds: .Some(0) }
+        let modes: Vec<str> = [
+            "rainbow", "color_shift", "color_pulse", "color_wave", "fixed",
+            "visor", "marquee", "blink", "sequential", "rainbow2",
+        ]
+        let codes: Vec<u8> = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10]
+        for i in 0..modes.len() {
+            let io = Transport { replies: Vec.filled(5, Vec.zeroed_u8(16)) }
+            let state: Map<str, str> = Map.new()
+            let a = Action { kind: "color", channel: "led2", mode: modes[i].clone() }
+            commander_lighting(d, mut io, a, o, mut state)?
+            assert io.writes[3].slice(0, 10) == [0, 0x35, 1, 203, 1, codes[i], 0, 1, 1, 255]
+        }
+    }
+}
+
+test "Commander Pro effect limit is checked before resetting any channel" {
+    provide { Native } {
+        let io = Transport { replies: Vec.filled(68, Vec.zeroed_u8(16)) }
+        let state: Map<str, str> = Map.new()
+        let d = Device { product_id: 0xc10 }
+        let a = Action { kind: "color", channel: "led1", mode: "fixed", colors: [[10, 20, 30]] }
+        for _ in 0..7u64 {
+            commander_lighting(d, mut io, a, Options {}, mut state)?
+        }
+        io.writes.clear()
+        let saved = state.get("effects")?
+        a.channel = "sync"
+        assert (try commander_lighting(d, mut io, a, Options {}, mut state)).is_err()
+        assert saved == state.get("effects")?
+        assert io.writes.is_empty()
+        a.channel = "led2"
+        commander_lighting(d, mut io, a, Options {}, mut state)?
+        assert io.writes.len() == 12
+        assert corsair_saved<Vec<CommanderEffect>>(state, "effects", [])?.len() == 8
+    }
+}
+
+test "Commander Pro effects are replayed until cleared" {
+    provide { Native } {
+        let io = Transport { replies: Vec.filled(16, Vec.zeroed_u8(16)) }
+        let state: Map<str, str> = Map.new()
+        let d = Device { product_id: 0xc10 }
+        let o = Options { speed: .Some("slow"), backward: true, start_led: .Some(200), maximum_leds: .Some(20) }
+        let a = Action { kind: "color", channel: "sync", mode: "fixed", colors: [[1, 2, 3]] }
+        commander_lighting(d, mut io, a, o, mut state)?
+        a.channel = "led2"
+        a.mode = "color_wave"
+        commander_lighting(d, mut io, a, o, mut state)?
+        a.channel = "led1"
+        a.mode = "clear"
+        commander_lighting(d, mut io, a, o, mut state)?
+        assert io.writes.len() == 16
+        assert io.writes[6].slice(0, 13) == [0, 0x35, 0, 199, 5, 4, 2, 0, 0, 255, 1, 2, 3]
+        assert io.writes[6] == io.writes[12]
+        assert io.writes[7] == io.writes[13]
+        assert io.writes[14].slice(0, 6) == [0, 0x35, 1, 199, 5, 3]
+        assert io.writes[15].slice(0, 3) == [0, 0x33, 255]
+        assert !state.contains("effects")
+    }
+}
+
+test "Lighting Node Core exposes one LED port and no fans" {
+    provide { Native, std.sys.MemFs } {
+        let io = Transport { replies: Vec.filled(5, Vec.zeroed_u8(16)) }
+        let state: Map<str, str> = Map.new()
+        let d = Device { driver: "CommanderPro", product_id: 0xc1a }
+        let o = Options {}
+        let speed = Action { kind: "fixed", channel: "sync", duty: 50 }
+        assert (try corsair_pro(d, mut io, speed, o, mut state)).is_err()
+        assert corsair_pro(d, mut io, Action { kind: "status" }, o, mut state)?.is_empty()
+        let off = Action { kind: "color", channel: "led", mode: "off" }
+        let _ = corsair_pro(d, mut io, off, o, mut state)?
+        assert io.writes[3].slice(0, 10) == [0, 0x35, 0, 0, 204, 4, 1, 1, 0, 255]
+        assert io.writes.len() == 5
+    }
+}
+
+test "Malformed saved controller settings never trigger writes" {
+    provide { Native, std.sys.MemFs } {
+        let io = Transport {}
+        let state: Map<str, str> = Map.new()
+        let d = Device { product_id: 0xc10 }
+        let a = Action { kind: "fixed", channel: "fan1", duty: 50 }
+        state.insert("ports", r#"{"sensors":[],"modes":[]}"#)
+        assert (try corsair_pro(d, mut io, a, Options {}, mut state)).is_err()
+        state.insert("fans", "not valid json")
+        assert (try coolit_run(mut io, a, Options {}, mut state)).is_err()
+        assert (try platinum_run(d, mut io, a, Options {}, mut state)).is_err()
+        let effect = CommanderEffect {
+            port: 1, start: 203, count: 2, mode: 4, speed: 1, forward: true, random: false, colors: [[1, 2, 3]],
+        }
+        let effects: Vec<CommanderEffect> = [move effect]
+        save(mut state, "effects", effects)
+        let color = Action { kind: "color", channel: "led2", mode: "fixed", colors: [[1, 2, 3]] }
+        assert (try commander_lighting(d, mut io, color, Options {}, mut state)).is_err()
+        assert io.writes.is_empty()
+    }
+}

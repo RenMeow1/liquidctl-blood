@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+// A USB serial string may contain terminal escapes.
+pub fn plain(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        if c < 32 || (c >= 127 && c <= 159) { out.push(" ") }
+        else { std.text.push_char(mut out, ch) }
+    }
+    move out
+}
+
+priv fn style(text: str, code: str, styled: bool) -> str {
+    if styled { "\x1b[${code}m$text\x1b[0m" } else { text.clone() }
+}
+
+priv fn hex_id(id: u16) -> str {
+    std.enc.hex_str([(id >> 8).to_u8(), (id & 255).to_u8()])
+}
+
+priv fn json_address(d: Device) -> std.json.Value {
+    let numeric: Option<u8> = try std.num.parse_u8(d.address)
+    if d.bus.starts_with("usb") && numeric is .Some(n) {
+        return std.json.Value.from_u64(n.to_u64())
+    }
+    .Str(d.address.clone())
+}
+
+@derive(std.Json)
+priv struct DeviceReport {
+    description: str
+    vendor_id: Option<u16>
+    product_id: Option<u16>
+    release_number: Option<u16>
+    serial_number: Option<str>
+    bus: str
+    address: std.json.Value
+    port: Option<Vec<u8>>
+    driver: str
+    experimental: bool
+}
+
+priv fn device_json(d: Device) -> str {
+    std.json.encode(DeviceReport {
+        description: d.description.clone(),
+        vendor_id: if d.vendor_id == 0 { .None } else { .Some(d.vendor_id) },
+        product_id: if d.product_id == 0 { .None } else { .Some(d.product_id) },
+        release_number: d.release_number, serial_number: d.serial_number.clone(),
+        bus: d.bus.clone(), address: json_address(d), port: d.port.clone(),
+        driver: d.driver.clone(), experimental: d.experimental
+    })
+}
+
+@derive(std.Json)
+priv struct StatusReport {
+    description: str
+    bus: str
+    address: std.json.Value
+    status: Vec<Reading>
+}
+
+priv fn status_json(d: Device, rows: Vec<Reading>) -> str {
+    std.json.encode(StatusReport {
+        description: d.description.clone(), bus: d.bus.clone(),
+        address: json_address(d), status: rows.clone()
+    })
+}
+
+priv fn metadata(mut out: str, key: str, text: str, styled: bool) {
+    let label = ""
+    std.text.push_pad_end(mut label, key, 10, std.text.Char(32))
+    out.push("  ")
+    out.push(style(label, "2", styled))
+    out.push("  ${plain(text)}\n")
+}
+
+priv fn list_text(devices: Vec<Device>, f: Filter, verbose: bool, styled: bool) -> str {
+    if devices.is_empty() { return "No matching devices found.\n" }
+    let empty = Filter {}
+    let label = if f != empty && f.device.is_none() { "Result" } else { "Device" }
+    let out = ""
+    for i in 0..devices.len() {
+        let d = devices[i]
+        if verbose && i > 0 { out.push("\n") }
+        let index = f.device ?? i
+        out.push(style("$label #$index", "36;1", styled))
+        out.push("  ")
+        out.push(style(plain(d.description), "1", styled))
+        out.push("\n")
+        if !verbose { continue }
+        if d.vendor_id != 0 || d.product_id != 0 {
+            let ids = "${hex_id(d.vendor_id)}:${hex_id(d.product_id)}"
+            if d.release_number is .Some(v) { ids.push("  rev ${hex_id(v)}") }
+            metadata(mut out, "ID", ids, styled)
+        }
+        if d.serial_number is .Some(s) && !s.is_empty() { metadata(mut out, "Serial", s, styled) }
+        let loc = "${d.bus}  ${d.address}"
+        if d.port is .Some(port) {
+            let parts: Vec<str> = []
+            for p in port { parts.push("$p") }
+            loc.push("  port ")
+            loc.push(std.text.join(parts, "."))
+        }
+        metadata(mut out, "Location", loc, styled)
+        metadata(mut out, "Driver", d.driver, styled)
+        if d.hwmon is .Some(p) { metadata(mut out, "hwmon", p, styled) }
+    }
+    move out
+}
+
+priv fn reading_value(row: Reading) -> str {
+    if row.value.is_null() { return "N/A" }
+    if row.value.as_bool() is .Some(b) { return if b { "Yes" } else { "No" } }
+    if row.value.as_str() is .Some(s) { return plain(s) }
+    if row.value.as_f64() is .Some(x) {
+        match row.unit {
+            "°C" => return std.text.fmt_f64_fixed_ties_even(x, 1)
+            "%" | "rpm" => return std.text.fmt_f64_fixed_ties_even(x, 0)
+            "A" | "V" | "W" => return std.text.fmt_f64_fixed_ties_even(x, 2)
+            _ => ()
+        }
+    }
+    row.value.encode()
+}
+
+priv fn status_text(d: Device, rows: Vec<Reading>, a: Action, styled: bool) -> str {
+    let name = style(plain(d.description), "1;36", styled)
+    if rows.is_empty() {
+        let ch = plain(a.channel)
+        let message = match a.kind {
+            "status" => "No readings available"
+            "initialize" => "Initialized"
+            "fixed" => "Requested ${a.duty}% for $ch"
+            "profile" | "rpm" => "Updated $ch curve"
+            _ => "$ch · ${plain(a.mode)}"
+        }
+        return "$name  $message\n"
+    }
+    let out = "$name\n"
+    let width: u64 = 0
+    let digits: u64 = 0
+    let values: Vec<str> = []
+    for r in rows {
+        let v = reading_value(r)
+        width = std.num.max(width, std.text.char_count(r.key))
+        digits = std.num.max(digits, std.text.char_count(v))
+        values.push(move v)
+    }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        out.push("  ")
+        std.text.push_pad_end(mut out, plain(r.key), width, std.text.Char(32))
+        out.push("    ")
+        let value = ""
+        std.text.push_pad_start(mut value, values[i], digits, std.text.Char(32))
+        out.push(style(value, "1", styled))
+        if !r.unit.is_empty() {
+            out.push(" ")
+            out.push(style(plain(r.unit), "2", styled))
+        }
+        out.push("\n")
+    }
+    out.push("\n")
+    move out
+}

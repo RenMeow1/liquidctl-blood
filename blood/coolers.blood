@@ -1,0 +1,93 @@
+// Asetek USBXpress and ASUS HID protocols, derived from liquidctl.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Read a single register or a related group without initializing the device.
+@derive(Copy, Eq)
+pub enum CoolerDiagnostic {
+    Firmware
+    AuraConfiguration
+    CoolerDuty
+    CoolerStatus
+    ControllerDuty
+    ControllerSpeeds
+    LiquidTemperature
+    FanSpeeds
+    PumpMode
+    PumpSpeed
+}
+
+/// Query a controller over an open transport. Legacy 690LC status requires
+/// the saved duties, so use a status action for that protocol instead.
+pub fn coolers_diagnose_with(
+    d: Device, mut io: Transport, query: CoolerDiagnostic,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    match d.driver {
+        "AsusRyujin" | "AsusRyuo" | "AuraLed" => asus_diagnose(d, mut io, query)?
+        "HydroPro" if query is .Firmware | .LiquidTemperature | .FanSpeeds | .PumpMode | .PumpSpeed => {
+            io.control(0x40, 2, 2)?
+            hydro_pro_diagnose(d, mut io, query)?
+        }
+        "Modern690Lc" | "Hydro690Lc" if query is .Firmware => {
+            io.control(0x40, 2, 2)?
+            let msg = asetek_transact(mut io, [[0x14, 0, 0, 0]])?
+            [asetek_firmware(msg, 23)?]
+        }
+        "Legacy690Lc" => fail Error { message: "legacy 690LC requires a status request that reapplies both speeds" }
+        _ => fail Error { message: "diagnostic unsupported by ${d.driver}" }
+    }
+}
+
+/// Switch a discovered generic Asetek 690LC to legacy mode before sending any USB command.
+pub fn Device.downgrade_to_legacy(move d: Device) -> Device fails { Error } {
+    if d.driver != "Modern690Lc" {
+        fail Error { message: "expected a modern Asetek 690LC" }
+    }
+    let .Some(m) = model(d.vendor_id, d.product_id, true) else {
+        fail Error { message: "no legacy protocol for this USB ID" }
+    }
+    if m.driver != "Legacy690Lc" { fail Error { message: "no legacy protocol for this USB ID" } }
+    let legacy = move d
+    legacy.driver = m.driver
+    legacy.description = m.description
+    legacy
+}
+
+/// Execute an ASUS or Asetek command, updating legacy duties after successful writes.
+pub fn coolers_run(
+    d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    match d.driver {
+        "AsusRyujin" | "AsusRyuo" | "AuraLed" => asus_run(d, mut io, a, o)?
+        "Modern690Lc" | "Hydro690Lc" | "Legacy690Lc" | "HydroPro" => {
+            // Enable USBXpress clear-to-send and leave it enabled for subsequent readers.
+            io.control(0x40, 2, 2)?
+            if d.driver == "HydroPro" {
+                hydro_pro_run(d, mut io, a, o)?
+            } else {
+                asetek_run(d, mut io, a, o, mut state)?
+            }
+        }
+        _ => fail Error { message: "unknown cooler driver ${d.driver}" }
+    }
+}
+
+// Both generations use separate temperature and duty arrays. Unused entries
+// must request full speed at 60 °C.
+priv fn asetek_curve(cmd: u8, fan: u8, points: Vec<Point>, capacity: u64) -> Vec<u8> fails { Error } {
+    if points.is_empty() || points.len() > capacity {
+        fail Error { message: "expected 1 to $capacity fan curve points" }
+    }
+    let data: Vec<u8> = [cmd, fan]
+    for p in points { data.push(p.temp) }
+    for _ in points.len()..capacity { data.push(60) }
+    for p in points { data.push(std.num.min(p.duty, 100).to_u8()) }
+    for _ in points.len()..capacity { data.push(100) }
+    data
+}
+
+priv fn asetek_firmware(msg: Vec<u8>, at: u64) -> Reading fails { Error } {
+    if msg.len() < at + 4 { fail Error { message: "short Asetek firmware report" } }
+    let version = "${msg[at]}.${msg[at + 1]}.${msg[at + 2]}.${msg[at + 3]}"
+    reading("Firmware version", version, "")
+}

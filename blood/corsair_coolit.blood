@@ -1,0 +1,96 @@
+// CoolIT H110i GT register protocol.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn coolit_send(mut io: Transport, mut seq: u8, ops: Vec<Vec<u8>>, minimum: u64)
+    -> Vec<u8> needs { Native } fails { Error } {
+    let packet: Vec<u8> = [0]
+    for op in ops {
+        seq = seq % 31 + 1
+        packet.push(seq)
+        packet.append_copy(op)
+    }
+    if packet.len() > 64 { fail Error { message: "oversized CoolIT packet" } }
+    let length = packet.len() - 1
+    packet[0] = length.to_u8()
+    // Only multi-register operations use a full-length report.
+    if ops.len() > 1 { packet.resize_u8(64, 0) }
+    io.clear()?
+    io.write(packet)?
+    io.read_min(64, minimum)?
+}
+
+priv fn coolit_firmware(mut io: Transport, mut seq: u8) -> Reading needs { Native } fails { Error } {
+    let b = coolit_send(mut io, mut seq, [[9, 1]], 4)?
+    corsair_firmware(b[3], b[2])
+}
+
+priv fn coolit_max(mut io: Transport, mut seq: u8) -> u16 needs { Native } fails { Error } {
+    let b = coolit_send(mut io, mut seq, [[6, 0x10, 0], [9, 0x17]], 6)?
+    le(b, 4)?
+}
+
+priv fn coolit_configure(mut io: Transport, mut seq: u8, index: u8, fan: CorsairFan)
+    needs { Native } fails { Error } {
+    if fan.points.is_empty() {
+        let _ = coolit_send(mut io, mut seq, [[6, 0x10, index]], 1)?
+        let _ = coolit_send(mut io, mut seq, [[6, 0x12, 2]], 1)?
+        let _ = coolit_send(mut io, mut seq, [[6, 0x13, percent_byte(fan.duty)]], 1)?
+        return
+    }
+    let ceiling = coolit_max(mut io, mut seq)?.to_u32()
+    let temps: Vec<u8> = [10, 0x1a, 10]
+    let speeds: Vec<u8> = [10, 0x19, 10]
+    for p in fan.points {
+        temps.push(0)
+        temps.push(p.temp)
+        let rpm = ceiling * p.duty.to_u32() / 100
+        // This table intentionally uses a modulo-255 low byte.
+        let low = rpm % 255
+        speeds.push(low.to_u8())
+        speeds.push(((rpm - low) >> 8).to_u8())
+    }
+    let _ = coolit_send(mut io, mut seq, [[6, 0x10, index]], 1)?
+    let _ = coolit_send(mut io, mut seq, [[6, 0x12, 14]], 1)?
+    let _ = coolit_send(mut io, mut seq, [move speeds], 1)?
+    let _ = coolit_send(mut io, mut seq, [move temps], 1)?
+}
+
+priv fn coolit_run(mut io: Transport, a: Action, o: Options, mut state: Map<str, str>)
+    -> Vec<Reading> needs { Native } fails { Error } {
+    let seq: u8 = 1
+    match a.kind {
+        "initialize" => {
+            let mode = o.pump_mode ?? "quiet"
+            if mode != "quiet" && mode != "extreme" {
+                warn("CoolIT supports quiet and extreme pump modes. Using quiet.")
+            }
+            let firmware = coolit_firmware(mut io, mut seq)?
+            save(mut state, "extreme", mode == "extreme")
+            [move firmware]
+        }
+        "status" => {
+            let b = coolit_send(mut io, mut seq, [
+                [9, 0x0e], [6, 0x10, 0], [9, 0x16], [6, 0x10, 1],
+                [9, 0x16], [6, 0x10, 2], [9, 0x16],
+            ], 22)?
+            [
+                reading("Liquid temperature", b[3].to_f64() + b[2].to_f64() / 255.0, "°C"),
+                reading("Fan 1 speed", le(b, 8)?, "rpm"),
+                reading("Fan 2 speed", le(b, 14)?, "rpm"),
+                reading("Pump speed", le(b, 20)?, "rpm"),
+            ]
+        }
+        "fixed" | "profile" => {
+            let fans = corsair_fans(state, 2, 5, a, o.verbose)?
+            for i in 0..2u64 { coolit_configure(mut io, mut seq, i.to_u8(), fans[i])? }
+            let rpm: u16 = if load(state, "extreme", false) { 0x0b86 } else { 0x092e }
+            let pump: Vec<u8> = [8, 0x14]
+            pump.push_u16_le(rpm)
+            let _ = coolit_send(mut io, mut seq, [[6, 0x10, 2], move pump], 1)?
+            save(mut state, "fans", fans)
+            []
+        }
+        _ => fail Error { message: "operation unsupported by CoolIT" }
+    }
+}

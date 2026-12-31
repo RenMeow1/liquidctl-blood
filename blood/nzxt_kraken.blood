@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// One-shot speed change. Firmware may subsequently reapply the active curve.
+pub fn kraken2_instantaneous_speed(d: Device, mut io: Transport, channel: str, duty: u8) needs { Native } fails { Error } {
+    nz_validate_instantaneous(d, channel, duty)?
+    io.write(padded([2, 0x4d, if channel == "fan" { 0 } else { 0x40 }, 0, duty], 65)?)?
+}
+
+priv fn nz_validate_instantaneous(d: Device, channel: str, duty: u8) fails { Error } {
+    if d.driver != "Kraken2" || d.product_id != 0x170e { fail Error { message: "requires a Kraken X42, X52, X62 or X72" } }
+    if channel != "fan" && channel != "pump" { fail Error { message: "expected fan or pump" } }
+    if duty > 100 { fail Error { message: "expected a duty in 0..=100" } }
+}
+
+// Both channels share the same 36-temperature grid.
+priv fn nz_curve2(mut io: Transport, base: u8, points: Vec<Point>) needs { Native } fails { Error } {
+    let profile = normalize(points, 60)
+    for i in 0..36u8 {
+        let t = if i < 30 { 20 + i } else { 50 + (i - 30) * 2 }
+        io.write(padded([2, 0x4d, base + i, t, interpolate(profile, t)], 65)?)?
+    }
+}
+
+priv fn nz_kraken(d: Device, model: NzModel, mut io: Transport, a: Action, path: Option<str>) -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    if a.kind == "initialize" {
+        if model == .Kraken2 || model == .M22 {
+            let info = Kraken2Info.read_with(d.product_id, mut io)?
+            if info.supports_cooling_profiles {
+                nz_curve2(mut io, 0x80, [
+                    Point { temp: 20, duty: 25 }, Point { temp: 30, duty: 50 },
+                    Point { temp: 50, duty: 90 }, Point { temp: 60, duty: 100 }
+                ])?
+                nz_curve2(mut io, 0xc0, [
+                    Point { temp: 20, duty: 50 }, Point { temp: 30, duty: 60 },
+                    Point { temp: 40, duty: 90 }, Point { temp: 50, duty: 100 }
+                ])?
+            }
+            return [reading("Firmware version", info.display_version(), "")]
+        }
+        return nz_kraken3_rows(nz_kraken3_query(d.product_id, mut io, path.is_none() || model != .X3)?)?
+    }
+    if a.kind == "status" { return nz_kraken_status(model, mut io, path)? }
+    if a.kind != "fixed" && a.kind != "profile" { fail Error { message: "unsupported Kraken operation" } }
+    let fan = match a.channel {
+        "pump" if model != .M22 => false,
+        "fan" if model == .Kraken2 || model == .Z3 || model == .Lcd2023 => true,
+        _ => fail Error { message: "unsupported Kraken speed channel: ${a.channel}" }
+    }
+    let points: Vec<Point> = if a.kind == "fixed" {
+        [Point { temp: 0, duty: a.duty.to_u16() },
+         Point { temp: if model == .Kraken2 { 59 } else { 58 }, duty: a.duty.to_u16() }]
+    } else { a.points.clone() }
+    if model == .Kraken2 {
+        let info = Kraken2Info.read_with(d.product_id, mut io)?
+        if info.supports_cooling_profiles {
+            nz_curve2(mut io, if fan { 0x80 } else { 0xc0 }, points)?
+        } else {
+            if a.kind != "fixed" { fail Error { message: "Kraken firmware before v3 does not support speed curves" } }
+            kraken2_instantaneous_speed(d, mut io, a.channel, a.duty)?
+        }
+    } else {
+        nz_speed3(model, mut io, fan, points, a, path)?
+    }
+    []
+}
+
+priv fn nz_pwm(path: str, duty: u8) needs { std.sys.Fs } fails { Error } {
+    let pwm = duty.to_u16() * 255 / 100
+    std.sys.write_text(path, "$pwm") ?? fail Error { message: "writing $path" }
+}
+
+priv fn nz_speed3(model: NzModel, mut io: Transport, fan: bool, points: Vec<Point>, a: Action, path: Option<str>) needs { Native, std.sys.Fs } fails { Error } {
+    let channel: u8 = if fan { 2 } else { 1 }
+    let minimum: u8 = if fan { 0 } else { 20 }
+    let profile = normalize(points, 59)
+    let curve: Vec<u8> = []
+    for t in 20..=59u8 {
+        curve.push(std.num.clamp(interpolate(profile, t), minimum, 100))
+    }
+    if path is .Some(dir) {
+        let pwm = std.path.join(dir, "pwm$channel")
+        let enable = std.path.join(dir, "pwm${channel}_enable")
+        if a.kind == "fixed" {
+            if std.sys.Fs.exists(pwm) ?? false {
+                nz_pwm(pwm, std.num.max(a.duty, minimum))?
+                std.sys.write_text(enable, "1") ?? fail Error { message: "writing $enable" }
+                return
+            }
+        } else if std.sys.Fs.exists(enable) ?? false {
+            for i in 0..curve.len() {
+                nz_pwm(std.path.join(dir, "temp${channel}_auto_point${i + 1}_pwm"), curve[i])?
+            }
+            sleep_ms(200)
+            std.sys.write_text(enable, "2") ?? fail Error { message: "writing $enable" }
+            return
+        }
+    }
+    let recent: u8 = if model == .Lcd2023 { 1 } else { 0 }
+    let msg: Vec<u8> = [0x72, channel, recent, if fan { recent } else { 0 }]
+    msg.append_move(move curve)
+    nz_send(mut io, msg)?
+}
+
+priv fn nz_kraken_status(model: NzModel, mut io: Transport, path: Option<str>) -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    if model == .M22 { return [] }
+    let lcd = model == .Z3 || model == .Lcd2023
+    if path is .Some(dir) {
+        let rows: Vec<Reading> = [reading("Liquid temperature", hwmon(dir, "temp1_input")?.to_f64() / 1000.0, "°C")]
+        if model == .Kraken2 {
+            rows.push(reading("Fan speed", hwmon(dir, "fan1_input")?, "rpm"))
+            rows.push(reading("Pump speed", hwmon(dir, "fan2_input")?, "rpm"))
+        } else {
+            rows.push(reading("Pump speed", hwmon(dir, "fan1_input")?, "rpm"))
+            if lcd || (std.sys.Fs.exists(std.path.join(dir, "pwm1")) ?? false) {
+                rows.push(reading("Pump duty", hwmon(dir, "pwm1")?.to_f64() * 100.0 / 255.0, "%"))
+            }
+            if lcd {
+                rows.push(reading("Fan speed", hwmon(dir, "fan2_input")?, "rpm"))
+                rows.push(reading("Fan duty", hwmon(dir, "pwm2")?.to_f64() * 100.0 / 255.0, "%"))
+            }
+        }
+        return move rows
+    }
+    io.clear()?
+    if model == .Kraken2 {
+        let m = io.read_min(64, 7)?
+        return [
+            reading("Liquid temperature", m[1].to_f64() + m[2].to_f64() / 10.0, "°C"),
+            reading("Fan speed", be(m, 3)?, "rpm"),
+            reading("Pump speed", be(m, 5)?, "rpm")
+        ]
+    }
+    if lcd { nz_send(mut io, [0x74, 1])? }
+    let m = io.read_min(64, if lcd { 26 } else { 20 })?
+    if m[15] == 255 && m[16] == 255 { warn("Warning: unexpected temperature reading, possible Kraken firmware fault") }
+    let rows: Vec<Reading> = [
+        reading("Liquid temperature", m[15].to_f64() + m[16].to_f64() / 10.0, "°C"),
+        reading("Pump speed", le(m, 17)?, "rpm"),
+        reading("Pump duty", m[19], "%")
+    ]
+    if lcd {
+        rows.push(reading("Fan speed", le(m, 23)?, "rpm"))
+        rows.push(reading("Fan duty", m[25], "%"))
+    }
+    move rows
+}

@@ -1,0 +1,225 @@
+// Commander Core / Core XT / ST. Preserve the profiles of unselected ports.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Copy)
+priv struct CorsairEndpoint {
+    mode: u8
+    kind: u8
+}
+
+priv const CORE_SPEED: CorsairEndpoint = CorsairEndpoint { mode: 0x17, kind: 6 }
+priv const CORE_PORT: CorsairEndpoint = CorsairEndpoint { mode: 0x1a, kind: 9 }
+priv const CORE_LEDS: CorsairEndpoint = CorsairEndpoint { mode: 0x20, kind: 15 }
+priv const CORE_TEMP: CorsairEndpoint = CorsairEndpoint { mode: 0x21, kind: 16 }
+priv const CORE_MODE: CorsairEndpoint = CorsairEndpoint { mode: 0x60, kind: 3 }
+priv const CORE_DUTY: CorsairEndpoint = CorsairEndpoint { mode: 0x61, kind: 4 }
+priv const CORE_CURVE: CorsairEndpoint = CorsairEndpoint { mode: 0x62, kind: 5 }
+
+priv fn core_command(mut io: Transport, cmd: Vec<u8>) -> Vec<u8> needs { Native } fails { Error } {
+    let packet: Vec<u8> = [0, 8]
+    packet.append_copy(cmd)
+    let report = padded(packet, 97)?
+    io.clear()?
+    io.write(report)?
+    for _ in 0..16u64 {
+        let b = io.read_min(96, 1)?
+        if b[0] != 0 { continue }
+        if b.len() < 3 { fail Error { message: "truncated Commander Core response header" } }
+        if b[1] != cmd[0] { fail Error { message: "Commander Core response does not match command" } }
+        return move b
+    }
+    fail Error { message: "no Commander Core response after 16 reports" }
+}
+
+priv fn core_open(mut io: Transport, ep: CorsairEndpoint) needs { Native } fails { Error } {
+    let bank: u8 = if ep.mode >= 0x60 { 0x6d } else { 0 }
+    let _ = core_command(mut io, [13, 0, ep.mode, bank])?
+}
+
+priv fn core_close(mut io: Transport) needs { Native } fails { Error } {
+    let _ = core_command(mut io, [5, 1, 0])?
+}
+
+priv fn core_read(mut io: Transport, ep: CorsairEndpoint) -> Vec<u8> needs { Native } fails { Error } {
+    core_open(mut io, ep)?
+    defer core_close(mut io)?
+    let first = core_command(mut io, [8, 0, 1])?
+    let mid = core_command(mut io, [8, 0, 2])?
+    let last = core_command(mut io, [8, 0, 3])?
+    if first.len() < 6 || first[3] != ep.kind || first[4] != 0 {
+        fail Error { message: "invalid Commander Core data type or length" }
+    }
+    let data = first.slice(5, first.len())
+    data.append_copy(mid.slice(3, mid.len()))
+    data.append_copy(last.slice(3, last.len()))
+    move data
+}
+
+priv fn core_write(mut io: Transport, ep: CorsairEndpoint, data: Vec<u8>) needs { Native } fails { Error } {
+    // Verify the data type immediately before each write.
+    let _ = core_read(mut io, ep)?
+    core_open(mut io, ep)?
+    defer core_close(mut io)?
+    let cmd: Vec<u8> = [6, 0]
+    cmd.push_u16_le((data.len() + 2).to_u16())
+    cmd.append_copy([0, 0, ep.kind, 0])
+    let offset = std.num.min(87, data.len())
+    cmd.append_copy(data.slice(0, offset))
+    let _ = core_command(mut io, cmd)?
+    while offset < data.len() {
+        let stop = std.num.min(offset + 93, data.len())
+        let next: Vec<u8> = [7, 0]
+        next.append_copy(data.slice(offset, stop))
+        let _ = core_command(mut io, next)?
+        offset = stop
+    }
+}
+
+priv fn core_entries(mut io: Transport, ep: CorsairEndpoint, width: u64)
+    -> Vec<Vec<u8>> needs { Native } fails { Error } {
+    let data = core_read(mut io, ep)?
+    let count = data[0].to_u64()
+    if data.len() < count * width + 1 { fail Error { message: "truncated Commander Core response" } }
+    let out: Vec<Vec<u8>> = []
+    for i in 0..count { out.push(data.slice(1 + i * width, 1 + (i + 1) * width)) }
+    move out
+}
+
+priv fn core_firmware(mut io: Transport) -> Reading needs { Native } fails { Error } {
+    let b = core_command(mut io, [2, 0x13])?
+    if b.len() < 6 { fail Error { message: "short firmware response" } }
+    reading("Firmware version", "${b[3]}.${b[4]}.${b[5]}", "")
+}
+
+priv fn core_initialize(mut io: Transport, base: u64) -> Vec<Reading> needs { Native } fails { Error } {
+    let out: Vec<Reading> = [core_firmware(mut io)?]
+    let leds = core_entries(mut io, CORE_LEDS, 4)?
+    for i in 0..leds.len() {
+        let n = i + base
+        let key = if n == 0 { "AIO LED count" } else { "RGB port $n LED count" }
+        let value: Option<u16> = if le(leds[i], 0)? == 2 { .Some(le(leds[i], 2)?) } else { .None }
+        out.push(reading(key, value, ""))
+    }
+    let ports = core_entries(mut io, CORE_PORT, 1)?
+    for i in 0..ports.len() {
+        let n = i + base
+        let key = if n == 0 { "AIO port connected" } else { "Fan port $n connected" }
+        out.push(reading(key, ports[i][0] == 7, ""))
+    }
+    let sensors = core_entries(mut io, CORE_TEMP, 3)?
+    for i in 0..sensors.len() {
+        let n = i + base
+        let key = if n == 0 { "Water temperature sensor" } else { "Temperature sensor $n" }
+        out.push(reading(key, sensors[i][0] == 0, ""))
+    }
+    move out
+}
+
+priv fn core_monitor(mut io: Transport, base: u64, kind: str) -> Vec<Reading> needs { Native } fails { Error } {
+    let out: Vec<Reading> = []
+    if kind != "temperatures" {
+        let fans = core_entries(mut io, CORE_SPEED, 2)?
+        for i in 0..fans.len() {
+            let n = i + base
+            let key = if n == 0 { "Pump speed" } else { "Fan speed $n" }
+            out.push(reading(key, le(fans[i], 0)?, "rpm"))
+        }
+    }
+    if kind != "speeds" {
+        let sensors = core_entries(mut io, CORE_TEMP, 3)?
+        for i in 0..sensors.len() {
+            let connected = sensors[i][0] == 0
+            if !connected && kind != "temperatures" { continue }
+            let key = if base == 0 && i == 0 { "Water temperature" } else { "Temperature $i" }
+            let temp: Option<f64> = if connected { .Some(le(sensors[i], 1)?.to_f64() / 10.0) } else { .None }
+            out.push(reading(key, temp, "°C"))
+        }
+    }
+    move out
+}
+
+priv fn core_curves(data: Vec<u8>, selected: Vec<u64>, points: Vec<Point>) -> Vec<u8> fails { Error } {
+    if data.is_empty() { fail Error { message: "missing Commander Core fan count" } }
+    let updated: Vec<u8> = [data[0]]
+    let at: u64 = 1
+    for i in 0..data[0].to_u64() {
+        if at + 2 > data.len() { fail Error { message: "truncated curve header" } }
+        let stop = at + 2 + data[at + 1].to_u64() * 4
+        if stop > data.len() { fail Error { message: "truncated fan curve" } }
+        if selected.contains(i) {
+            updated.push(0)
+            updated.push(points.len().to_u8())
+            for p in points {
+                updated.push_u16_le(p.temp.to_u16() * 10)
+                updated.push_u16_le(std.num.min(p.duty, 100))
+            }
+        } else {
+            updated.append_copy(data.slice(at, stop))
+        }
+        at = stop
+    }
+    move updated
+}
+
+priv fn core_set_speed(mut io: Transport, selected: Vec<u64>, a: Action) needs { Native } fails { Error } {
+    let modes = core_read(mut io, CORE_MODE)?
+    let count = modes[0].to_u64()
+    if count > 7 || count >= modes.len() { fail Error { message: "invalid Commander Core fan count" } }
+    modes.truncate(count + 1)
+    for i in selected {
+        if i >= count { fail Error { message: "invalid Commander Core fan count" } }
+        modes[i + 1] = if a.kind == "fixed" { 0 } else { 2 }
+    }
+    core_write(mut io, CORE_MODE, modes)?
+    if a.kind == "fixed" {
+        let data = core_read(mut io, CORE_DUTY)?
+        if data[0] != modes[0] || data.len() <= count * 2 {
+            fail Error { message: "invalid duty table" }
+        }
+        data.truncate(1 + count * 2)
+        for i in selected { data.put_u16_le(1 + i * 2, std.num.min(a.duty, 100).to_u16()) }
+        core_write(mut io, CORE_DUTY, data)?
+    } else {
+        let data = core_read(mut io, CORE_CURVE)?
+        if data[0] != modes[0] { fail Error { message: "invalid fan curve count" } }
+        let updated = core_curves(data, selected, a.points)?
+        core_write(mut io, CORE_CURVE, updated)?
+    }
+}
+
+priv fn core_sleep(mut io: Transport) needs { Native } fails { Error } {
+    let _ = core_command(mut io, [1, 3, 0, 1])?
+}
+
+priv fn corsair_core(d: Device, mut io: Transport, a: Action) -> Vec<Reading> needs { Native } fails { Error } {
+    let base: u64 = if d.product_id == 0x0c2a { 1 } else { 0 }
+    if a.kind == "profile" && (a.points.len() < 2 || a.points.len() > 7) {
+        fail Error { message: "Commander Core profiles require 2 to 7 points" }
+    }
+    let selected: Vec<u64> = []
+    match a.kind {
+        "fixed" | "profile" => {
+            if base == 0 && a.channel == "pump" {
+                selected.push(0)
+            } else {
+                let fans = corsair_channels(a.channel, "fan", "fans", 6)?
+                for i in fans { selected.push(i + 1 - base) }
+            }
+        }
+        "status" | "speeds" | "temperatures" | "firmware" | "initialize" => {}
+        _ => fail Error { message: "operation unsupported by Commander Core" }
+    }
+    // Always restore hardware control, including when wake itself fails.
+    defer core_sleep(mut io)?
+    let _ = core_command(mut io, [1, 3, 0, 2])?
+    match a.kind {
+        "initialize" => core_initialize(mut io, base)?
+        "firmware" => [core_firmware(mut io)?]
+        "status" | "speeds" | "temperatures" => core_monitor(mut io, base, a.kind)?
+        _ => {
+            core_set_speed(mut io, selected, a)?
+            []
+        }
+    }
+}

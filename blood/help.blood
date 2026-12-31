@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const HELP: str = """
+Monitor and control liquid coolers, fans, lighting and power supplies
+
+Usage: liquidctl [OPTIONS] <COMMAND>
+
+Commands:
+  list        List supported devices connected to this computer
+  initialize  Initialize one controller or explicitly initialize all matches
+  status      Read sensors on all matching devices
+  set         Change a speed, lighting effect or screen on one controller
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose  Include device metadata and extended readings
+  -g, --debug    Log selected drivers and actions on stderr
+      --json     Print machine-readable liquidctl JSON
+  -h, --help     Print help
+  -V, --version  Print version
+
+Selection:
+  -m, --match <DESCRIPTION>  Match a description, ignoring case
+  -n, --pick <PICK>          Pick the Nth filtered result, counting from zero
+  -d, --device <DEVICE>      Select an index from the unfiltered list
+      --vendor <VENDOR>      Hexadecimal vendor ID
+      --product <PRODUCT>    Hexadecimal product ID
+      --release <RELEASE>    Hexadecimal device release
+      --serial <SERIAL>      Exact device serial number
+      --bus <BUS>            Bus name, e.g. hid, usb1 or i2c-0
+      --address <ADDRESS>    Device address or HID path
+      --usb-port <USB_PORT>  Port path, e.g. 1.3.2
+
+Lighting and display:
+      --speed <SPEED>                      Animation speed, typically slowest through fastest
+      --direction <DIRECTION>              Animation direction or MSI display orientation
+      --time-per-color <TIME_PER_COLOR>    Seconds per color
+      --time-off <TIME_OFF>                Seconds between flashes
+      --alert-threshold <ALERT_THRESHOLD>  Alert temperature in °C
+      --alert-color <ALERT_COLOR>          Color for a temperature alert
+      --start-led <START_LED>              First LED in the effect
+      --maximum-leds <MAXIMUM_LEDS>        Limit the number of LEDs in the effect
+
+Device options:
+      --single-12v-ocp
+          Enable single rail +12 V overcurrent protection on supported PSUs
+      --pump-mode <PUMP_MODE>
+          Controller-specific pump preset
+      --fan-mode <FAN_MODE>
+          Fan mode assignments such as 1:pwm,2:dc
+      --temperature-sensor <TEMPERATURE_SENSOR>
+          Temperature probe number for a Commander Pro curve
+      --legacy-690lc
+          Use the older NZXT protocol on Asetek 690LC
+      --non-volatile
+          Store changes on the controller where supported
+      --direct-access
+          Bypass Linux hwmon and communicate with the controller directly
+      --unsafe <UNSAFE_FEATURES>
+          Opt into named experimental features, separated by commas
+
+Examples:
+  liquidctl list -v
+  liquidctl status --json
+  liquidctl initialize all
+  liquidctl --match kraken set pump speed 70
+  liquidctl set fan speed 20 30 30 50 40 90 50 100
+  liquidctl set sync color fixed 0080ff
+  liquidctl set lcd screen brightness 75
+"""

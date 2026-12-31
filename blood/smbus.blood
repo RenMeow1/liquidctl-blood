@@ -1,0 +1,79 @@
+// Linux SMBus discovery and dispatch, based on liquidctl.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn smbus_probe(bus: SmbusAdapter, o: Options, f: Filter) -> Vec<Device> needs { std.sys.Fs, I2c } fails { Error } {
+    match bus.parent_driver {
+        .Some("i801_smbus") => smbus_dimms(bus)
+        .Some("nvidia") => smbus_gpu(bus, o, f)?
+        _ => []
+    }
+}
+
+/// Rediscover the current adapter before probing any supported devices.
+pub fn SmbusAdapter.find_devices(bus: SmbusAdapter, o: Options) -> Vec<Device> needs { std.sys.Fs, I2c } fails { Error } {
+    let .Some(current) = smbus_inspect(SMBUS_ROOT, bus.name()) else { return [] }
+    smbus_probe(current, o, Filter {})?
+}
+
+/// Candidate enumeration for the combined device inventory. Selection is
+/// applied after combining USB and SMBus devices for global --device indices.
+pub fn smbus_discover(o: Options, f: Filter) -> Vec<Device> needs { std.sys.Fs, I2c } fails { Error } {
+    let result: Vec<Device> = []
+    for entry in I2c.entries()? {
+        if f.device.is_none() && f.bus is .Some(name) && name != entry.name { continue }
+        if smbus_inspect(SMBUS_ROOT, entry.name) is .Some(bus) {
+            result.append_move(smbus_probe(bus, o, f)?)
+        }
+    }
+    move result
+}
+
+priv fn smbus_authorized(d: Device, a: Action, o: Options) -> bool fails { Error } {
+    let gpu = d.driver == "EvgaPascal" || d.driver == "RogTuring"
+    match a.kind {
+        "initialize" => return false
+        "status" if gpu && !o.verbose => return false
+        "status" => ()
+        "color" if gpu || d.driver == "VengeanceRgb" => {
+            if a.channel != "led" { fail Error { message: "expected led channel" } }
+        }
+        _ => fail Error { message: "operation unsupported by ${d.driver}" }
+    }
+    let feature = match d.driver {
+        "Ddr4Temperature" => "ddr4_temperature"
+        "VengeanceRgb" => "vengeance_rgb"
+        "EvgaPascal" if d.experimental => "experimental_evga_gpu"
+        "RogTuring" if d.experimental => "experimental_asus_gpu"
+        "EvgaPascal" | "RogTuring" => ""
+        _ => fail Error { message: "unknown SMBus driver" }
+    }
+    for name in ["smbus", feature] {
+        if !name.is_empty() && !o.unsafe_features.contains(name) {
+            if a.kind == "status" { return false }
+            fail Error { message: "requires --unsafe=$name" }
+        }
+    }
+    true
+}
+
+pub fn smbus_run(d: Device, a: Action, o: Options) -> Vec<Reading> needs { std.sys.Fs, I2c } fails { Error } {
+    if !smbus_authorized(d, a, o)? { return [] }
+    // A PCI-only ASUS listing uses 0xffff and must never reach i2c-dev.
+    let address = hex(d.address)?
+    if address >= 0x80 { fail Error { message: "invalid SMBus address, rediscover with --unsafe=smbus" } }
+    let .Some(bus) = smbus_inspect(SMBUS_ROOT, d.bus) else {
+        fail Error { message: "SMBus adapter changed, rediscover devices" }
+    }
+    // Recheck the complete fingerprint to reject forged and stale devices.
+    let current = smbus_probe(bus, o, Filter {})?
+    if !current.contains(d) { fail Error { message: "SMBus device identity changed, rediscover devices" } }
+    let gpu = d.driver == "EvgaPascal" || d.driver == "RogTuring"
+    // DIMM addresses identify the SPD EEPROM, never the command target.
+    let prefix: u8 = if a.kind == "status" { 0x18 } else { 0x58 }
+    let target = if gpu { address.to_u8() } else { prefix | (address.to_u8() & 7) }
+    let io = smbus_connect(bus, target, a.kind == "color")?
+    defer SmbusConnection.close(move io)
+    if gpu { smbus_gpu_run(mut io, d.driver, a, o)? }
+    else { smbus_ddr4(mut io, a, o)? }
+}

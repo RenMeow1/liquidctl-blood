@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn hex(s: str) -> u16 fails { Error } {
+    let start: u64 = if s.starts_with("0x") || s.starts_with("0X") { 2 } else { 0 }
+    if start == s.len() { fail Error { message: "missing hexadecimal number" } }
+    let value: u16 = 0
+    for i in start..s.len() {
+        let digit = std.enc.hex_nibble(s.byte(i)) ?? fail Error { message: "invalid hexadecimal ID: $s" }
+        if value > 4095 { fail Error { message: "hexadecimal ID out of range: $s" } }
+        value = value * 16 + digit.to_u16()
+    }
+    value
+}
+
+pub fn Filter.matches(f: Filter, d: Device) -> bool {
+    if f.vendor is .Some(v) && v != d.vendor_id { return false }
+    if f.product is .Some(v) && v != d.product_id { return false }
+    if f.release.is_some() && f.release != d.release_number { return false }
+    if f.serial.is_some() && f.serial != d.serial_number { return false }
+    if f.bus is .Some(v) && v != d.bus { return false }
+    if f.usb_port.is_some() && f.usb_port != d.port { return false }
+    if f.address is .Some(v) {
+        if d.bus.starts_with("i2c-") {
+            let x = hex(v) ?? return false
+            let y = hex(d.address) ?? return false
+            if x != y { return false }
+        } else if v != d.address { return false }
+    }
+    if f.description is .Some(v) {
+        let name = std.text.ascii_lower_str(d.description)
+        let q = std.text.ascii_lower_str(v)
+        if !name.contains(q) && !(d.driver == "HydroPlatinum" && name.replace("hydro ", "").contains(q)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Filter.select(f: Filter, devices: Vec<Device>) -> Vec<Device> fails { Error } {
+    if f.device is .Some(index) && index >= devices.len() { fail Error { message: "device index out of bounds" } }
+    let hits: u64 = 0
+    let selected: Vec<Device> = []
+    for i in 0..devices.len() {
+        if f.matches(devices[i]) {
+            if (f.pick ?? hits) == hits && (f.device ?? i) == i {
+                selected.push(devices[i].clone())
+            }
+            hits += 1
+        }
+    }
+    if f.device.is_some() && selected.is_empty() { fail Error { message: "device index does not match other filters" } }
+    move selected
+}

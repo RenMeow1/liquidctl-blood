@@ -1,0 +1,130 @@
+// Copyright Jonas Malaco and contributors. Based on work by Kristóf Jakab,
+// Sean Nelson and Chris Griffith. SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn asetek_transact(mut io: Transport, packets: Vec<Vec<u8>>) -> Vec<u8> needs { Native } fails { Error } {
+    io.control(0x40, 2, 1)?
+    for packet in packets { io.write(packet)? }
+    io.read_min(32, 1)?
+}
+
+priv fn asetek_legacy_speeds(mut io: Transport, pump: u8, fan: u8) -> Vec<u8> needs { Native } fails { Error } {
+    asetek_transact(mut io, [[0x13, pump], [0x12, fan]])?
+}
+
+priv fn asetek_status(msg: Vec<u8>) -> Vec<Reading> fails { Error } {
+    if msg.len() < 27 { fail Error { message: "short 690LC status report" } }
+    [
+        reading("Liquid temperature", msg[10].to_f64() + msg[14].to_f64() / 10.0, "°C"),
+        reading("Fan speed", be(msg, 0)?, "rpm"),
+        reading("Pump speed", be(msg, 8)?, "rpm"),
+        asetek_firmware(msg, 23)?,
+    ]
+}
+
+priv fn asetek_run(
+    d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    let legacy = d.driver == "Legacy690Lc"
+    let pump = std.num.clamp(load<u8>(state, "pump_duty", 100), 50, 100)
+    let fan = std.num.min(load<u8>(state, "fan_duty", 100), 100)
+    match a.kind {
+        // Legacy status requires reapplying both speeds.
+        "status" if legacy => return asetek_status(asetek_legacy_speeds(mut io, pump, fan)?)?
+        "status" => return asetek_status(asetek_transact(mut io, [[0x14, 0, 0, 0]])?)?
+        "initialize" => {
+            let _ = asetek_transact(mut io, [asetek_config(Options {})?])?
+            if legacy {
+                let _ = asetek_legacy_speeds(mut io, 100, 100)?
+                let _ = state.remove("pump_duty")
+                let _ = state.remove("fan_duty")
+            }
+        }
+        "fixed" if legacy => {
+            match a.channel {
+                "pump" => pump = std.num.clamp(a.duty, 50, 100)
+                "fan" => fan = std.num.min(a.duty, 100)
+                _ => fail Error { message: "expected pump or fan" }
+            }
+            let _ = asetek_legacy_speeds(mut io, pump, fan)?
+            save(mut state, "pump_duty", pump)
+            save(mut state, "fan_duty", fan)
+        }
+        "fixed" => {
+            let data: Vec<u8> = match a.channel {
+                // A direct override would interfere with future fan curves.
+                "fan" => {
+                    let duty = a.duty.to_u16()
+                    asetek_curve(0x11, 0, [Point { temp: 0, duty }, Point { temp: 59, duty }], 6)?
+                }
+                "pump" => {
+                    let duty = std.num.clamp(a.duty, 50, 100)
+                    let level = std.f64.round_ties_even((duty - 50).to_f64() / 50.0 * 17.0)
+                    [0x13, 0x32 + level.to_u8()]
+                }
+                _ => fail Error { message: "expected pump or fan" }
+            }
+            let _ = asetek_transact(mut io, [data])?
+        }
+        "profile" if !legacy && a.channel == "fan" => {
+            let _ = asetek_transact(mut io, [asetek_curve(0x11, 0, a.points, 6)?])?
+        }
+        "color" => {
+            let _ = asetek_transact(mut io, asetek_lighting(d.driver, a, o)?)?
+        }
+        _ => fail Error { message: "unsupported operation for ${d.description}" }
+    }
+    if o.non_volatile {
+        if legacy {
+            warn("Legacy 690LC does not support non-volatile settings, skipping")
+        } else {
+            let _ = asetek_transact(mut io, [[0x21]])?
+        }
+    }
+    []
+}
+
+priv fn asetek_config(o: Options) -> Vec<u8> fails { Error } {
+    let c: Vec<u8> = o.alert_color ?? [255, 0, 0]
+    if c.len() != 3 { fail Error { message: "expected an RGB alert color" } }
+    let threshold = std.num.min(o.alert_threshold ?? 45, 100)
+    [0x10, 0, 0, 0, 0, 0, 0, c[0], c[1], c[2], threshold, 0, 0, 1, 0, 0, 1, 0, 1]
+}
+
+priv fn asetek_lighting(driver: str, a: Action, o: Options) -> Vec<Vec<u8>> fails { Error } {
+    let legacy = driver == "Legacy690Lc"
+    let config = asetek_config(o)?
+    let default_time: u16 = if legacy && a.mode == "fading" { 5 } else { 1 }
+    let interval = std.num.clamp(o.time_per_color ?? default_time, 1, 255)
+    match a.mode {
+        "rainbow" if driver == "Modern690Lc" => {
+            let speed = std.num.parse_i32(o.speed ?? "3") ?? fail Error { message: "expected a numeric rainbow speed" }
+            // Disable blinking to avoid two conflicting effects.
+            return [[0x23, std.num.clamp(speed, 1, 6).to_u8()], config]
+        }
+        "blackout" => {
+            config[13] = 0
+            return [config]
+        }
+        "fading" => {
+            if a.colors.len() < 2 || a.colors[1].len() != 3 {
+                fail Error { message: "fading requires two colors" }
+            }
+            for i in 0..3u64 { config[4 + i] = a.colors[1][i] }
+            config[11] = interval.to_u8()
+            config[14] = 1
+        }
+        "blinking" => {
+            config[11] = std.num.clamp(o.time_off ?? interval, 1, 255).to_u8()
+            config[12] = interval.to_u8()
+            config[15] = 1
+        }
+        "fixed" => {}
+        _ => fail Error { message: "unsupported lighting mode ${a.mode} for $driver" }
+    }
+    if a.colors.is_empty() || a.colors[0].len() != 3 { fail Error { message: "expected a color" } }
+    for i in 0..3u64 { config[1 + i] = a.colors[0][i] }
+    let packets: Vec<Vec<u8>> = [config]
+    if !legacy { packets.push([0x23, 0]) }
+    packets
+}

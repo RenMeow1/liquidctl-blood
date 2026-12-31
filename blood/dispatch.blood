@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn Filter.discover(f: Filter, o: Options) -> Vec<Device> needs { Native, std.sys.Fs, I2c } fails { Error } {
+    let list: Vec<Device> = []
+    let i2c = f.bus is .Some(bus) && bus.starts_with("i2c-")
+    if f.device.is_some() || (f.usb_port.is_none() && (f.bus.is_none() || i2c)) {
+        list.append_move(smbus_discover(o, f)?)
+    }
+    if f.device.is_some() || !i2c { list.append_move(usb_discover(o)?) }
+    f.select(list)?
+}
+
+pub fn discover(o: Options) -> Vec<Device> needs { Native, std.sys.Fs, I2c } fails { Error } {
+    let filter = Filter {}
+    filter.discover(o)?
+}
+
+pub fn Action.validate(a: Action, d: Device) fails { Error } {
+    match a.kind {
+        "fixed" if a.duty > 100 => fail Error { message: "duty must be between 0 and 100%" }
+        "profile" | "rpm" => {
+            if a.points.is_empty() { fail Error { message: "empty speed profile" } }
+            if a.kind == "rpm" && d.driver != "CommanderPro" { fail Error { message: "RPM profiles require a Commander Pro" } }
+            for p in a.points {
+                if a.kind == "profile" && p.duty > 100 { fail Error { message: "expected duties from 0 to 100%" } }
+            }
+        }
+        "color" => {
+            for c in a.colors {
+                if c.len() != 3 { fail Error { message: "expected three color components" } }
+            }
+        }
+        "fixed" | "initialize" | "status" | "screen" => ()
+        _ => fail Error { message: "unsupported action ${a.kind}" }
+    }
+}
+
+/// Execute against an injected transport. Publish the new settings only after success.
+pub fn Device.execute_with(d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str,str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    a.validate(d)?
+    if o.alert_color is .Some(c) && c.len() != 3 { fail Error { message: "invalid alert color" } }
+    let next = state.clone()
+    let rows = match d.driver {
+        "CommanderCore" | "CommanderPro" | "Coolit" | "HydroPlatinum" => corsair_run(d, mut io, a, o, mut next)?
+        "Kraken2" | "KrakenX3" | "KrakenZ3" | "SmartDevice" | "SmartDevice2" |
+        "Nzxt2023RgbController" | "H1V2" | "ControlHub" => nzxt_run(d, mut io, a, o, mut next)?
+        "Modern690Lc" | "Legacy690Lc" | "Hydro690Lc" | "HydroPro" |
+        "AsusRyujin" | "AsusRyuo" | "AuraLed" => coolers_run(d, mut io, a, o, mut next)?
+        "CorsairHidPsu" | "NzxtEPsu" | "Aquacomputer" => power_run(d, mut io, a, o, mut next)?
+        "GA2LCD" | "LianLiUni" | "MpgCooler" | "RgbFusion2" => lighting_run(d, mut io, a, o, mut next)?
+        _ => fail Error { message: "unknown USB driver ${d.driver}" }
+    }
+    state = move next
+    move rows
+}
+
+priv fn run_usb(d: Device, a: Action, o: Options, mut state: Map<str,str>) -> Vec<Reading>
+    needs { Native, std.sys.Fs, std.sys.Process } fails { Error } {
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    d.execute_with(mut io, a, o, mut state)?
+}
+
+pub fn Device.execute(d: Device, a: Action, o: Options) -> Vec<Reading>
+    needs { Native, I2c, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Error } {
+    a.validate(d)?
+    if d.bus.starts_with("i2c-") { return smbus_run(d, a, o)? }
+    match d.driver {
+        "CommanderPro" | "Coolit" | "HydroPlatinum" | "Legacy690Lc" | "MpgCooler" => {
+            let store = device_store(d)?
+            store.transaction() { mut state => run_usb(d, a, o, mut state)? }?
+        }
+        _ => {
+            let state: Map<str,str> = Map.new()
+            run_usb(d, a, o, mut state)?
+        }
+    }
+}
+
+/// Low-level diagnostic access. Raw transfers bypass driver validation.
+pub fn Device.with_usb_transport<R>(d: Device, o: Options, run: (mut Transport) -> R from {} fails E) -> R from {}
+    needs { Native, std.sys.Fs } fails { Error, E } {
+    o.require("usb_raw")?
+    if d.driver == "MpgCooler" { check_coreliquid(d, o)? }
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    run(mut io)?
+}

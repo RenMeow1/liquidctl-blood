@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "CoolIT diagnostic requests preserve pump mode" {
+    provide { Native, std.sys.Host } {
+        let io = Transport { replies: [[0, 0, 7, 0x12], [0, 0, 0, 0, 0xd0, 7]] }
+        let d = Device { driver: "Coolit" }
+        let state: Map<str, str> = Map.new()
+        save(mut state, "extreme", true)
+        let fw = corsair_diagnose_with(d, mut io, .Firmware, Options {}, mut state)?
+        assert fw[0] == reading("Firmware version", "1.2.7", "")
+        let speed = corsair_diagnose_with(d, mut io, .MaximumFanSpeed, Options {}, mut state)?
+        assert speed[0] == reading("Maximum fan speed", 2000u16, "rpm")
+        assert io.writes[0] == [3, 2, 9, 1]
+        assert io.writes[1].slice(0, 8) == [7, 2, 6, 16, 0, 3, 9, 23]
+        assert load(state, "extreme", false)
+    }
+}
+
+test "CoolIT temperature and RPM registers" {
+    provide { Native } {
+        let report = Vec.zeroed_u8(64)
+        report[2] = 51
+        report[3] = 31
+        report.put_u16_le(8, 1499)
+        report.put_u16_le(14, 1709)
+        report.put_u16_le(20, 2702)
+        let io = Transport { replies: [move report] }
+        let state: Map<str, str> = Map.new()
+        let out = coolit_run(mut io, Action { kind: "status" }, Options {}, mut state)?
+        assert out == [
+            reading("Liquid temperature", 31.2f64, "°C"),
+            reading("Fan 1 speed", 1499u16, "rpm"),
+            reading("Fan 2 speed", 1709u16, "rpm"),
+            reading("Pump speed", 2702u16, "rpm"),
+        ]
+        assert io.writes[0].slice(0, 8) == [24, 2, 9, 14, 3, 6, 16, 0]
+    }
+}
+
+test "CoolIT curve keeps sibling and pump settings" {
+    provide { Native } {
+        let replies = Vec.filled(17, Vec.zeroed_u8(64))
+        replies[11].put_u16_le(4, 2000)
+        let io = Transport { replies: move replies }
+        let state: Map<str, str> = Map.new()
+        let o = Options { pump_mode: .Some("extreme") }
+        let _ = coolit_run(mut io, Action { kind: "initialize" }, o, mut state)?
+        let _ = coolit_run(mut io, Action { kind: "fixed", channel: "FaN1", duty: 42 }, o, mut state)?
+        let curve = Action { kind: "profile", channel: "fan2", points: [Point { temp: 20, duty: 30 }, Point { temp: 40, duty: 90 }] }
+        let _ = coolit_run(mut io, curve, o, mut state)?
+        assert io.writes[10].slice(2, 5) == [6, 0x13, 107]
+        assert io.writes[14].slice(2, 15) == [10, 0x19, 10, 90, 1, 15, 6, 215, 6, 215, 6, 215, 6]
+        assert io.writes[15].slice(2, 15) == [10, 0x1a, 10, 0, 20, 0, 40, 0, 60, 0, 60, 0, 60]
+        assert io.writes[16].slice(6, 10) == [8, 0x14, 0x86, 0x0b]
+    }
+}
+
+test "Corsair curves reserve space for the 60 degree failsafe" {
+    provide { Native, std.sys.Host } {
+        let io = Transport {}
+        let state: Map<str, str> = Map.new()
+        let a = Action { kind: "profile", channel: "fan" }
+        for i in 0..7u8 { a.points.push(Point { temp: 20 + i * 5, duty: 20 + i.to_u16() * 10 }) }
+        let d = Device { driver: "HydroPlatinum", product_id: 0xc17 }
+        assert (try corsair_run(d, mut io, a, Options {}, mut state)).is_err()
+        assert (try coolit_run(mut io, a, Options {}, mut state)).is_err()
+        assert io.writes.is_empty()
+        assert state.is_empty()
+    }
+}

@@ -1,0 +1,191 @@
+// Static queries never reset cooling or enable periodic reporting.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Snapshot of a Kraken X42, X52, X62, X72 or M22. The raw firmware version has four bytes.
+@derive(std.Json, Eq)
+pub struct Kraken2Info {
+    pub device_type: str
+    pub firmware_version: Vec<u8>
+    pub supports_lighting: bool = true
+    pub supports_cooling: bool
+    pub supports_cooling_profiles: bool
+}
+
+pub fn Kraken2Info.parse(pid: u16, report: Vec<u8>) -> Kraken2Info fails { Error } {
+    if pid != 0x170e && pid != 0x1715 { fail Error { message: "expected a Kraken2 product ID" } }
+    if report.len() < 15 { fail Error { message: "truncated Kraken2 firmware report" } }
+    Kraken2Info {
+        device_type: if pid == 0x170e { "Kraken X" } else { "Kraken M" }
+        firmware_version: report.slice(11, 15)
+        supports_cooling: pid == 0x170e
+        supports_cooling_profiles: pid == 0x170e && report[11] >= 3
+    }
+}
+
+/// Read one status report without reinitializing the cooler.
+pub fn Kraken2Info.read_with(pid: u16, mut io: Transport) -> Kraken2Info needs { Native } fails { Error } {
+    if pid != 0x170e && pid != 0x1715 { fail Error { message: "expected a Kraken2 product ID" } }
+    Kraken2Info.parse(pid, io.read_min(64, 15)?)?
+}
+
+/// Firmware v5 and later omit the middle two bytes from the displayed version.
+pub fn Kraken2Info.display_version(info: Kraken2Info) -> str {
+    let v = info.firmware_version
+    if v.len() != 4 { return "Unknown" }
+    if v[0] >= 5 { "${v[0]}.${v[3]}" } else { "${v[0]}.${v[2]}.${v[3]}" }
+}
+
+/// HUE 2 accessory IDs in physical order. Only the X3 has pump ring and logo outputs.
+@derive(std.Json, Eq)
+pub struct KrakenLedInfo {
+    pub external: Vec<u8>
+    pub pump_ring: Option<bool>
+    pub pump_logo: Option<bool>
+}
+
+/// Orientation is the number of clockwise quarter turns.
+@derive(std.Json, Eq, Copy)
+pub struct KrakenLcdInfo {
+    pub brightness: u8
+    pub orientation: u8
+}
+
+pub fn KrakenLcdInfo.degrees(lcd: KrakenLcdInfo) -> u16 {
+    lcd.orientation.to_u16() * 90
+}
+
+/// Kraken X3, Z3, Elite and Plus identification. Newer LCD models omit LED data.
+@derive(std.Json, Eq)
+pub struct Kraken3Info {
+    pub firmware_version: Vec<u8>
+    pub lcd: Option<KrakenLcdInfo> = .None
+    pub leds: Option<KrakenLedInfo> = .None
+}
+
+pub fn nzxt_parse_firm_info(msg: Vec<u8>) -> Vec<u8> fails { Error } {
+    if msg.len() < 20 || msg[0] != 0x11 || msg[1] != 1 { fail Error { message: "invalid Kraken firmware report" } }
+    msg.slice(17, 20)
+}
+
+pub fn nzxt_parse_lcd_info(msg: Vec<u8>) -> KrakenLcdInfo fails { Error } {
+    if msg.len() < 27 || msg[0] != 0x31 || msg[1] != 1 { fail Error { message: "invalid Kraken LCD report" } }
+    KrakenLcdInfo { brightness: msg[24], orientation: msg[26] }
+}
+
+pub fn nzxt_parse_led_info(pid: u16, msg: Vec<u8>) -> KrakenLedInfo fails { Error } {
+    let model = nz_model(pid)?
+    if model != .X3 && model != .Z3 && model != .Lcd2023 { fail Error { message: "expected a Kraken X3 or Z3 product ID" } }
+    if msg.len() < 15 || msg[0] != 0x21 || msg[1] != 3 { fail Error { message: "invalid Kraken LED report" } }
+    if msg[14].to_u64() != nz_leds(model) { fail Error { message: "unexpected Kraken LED channel count ${msg[14]}" } }
+    let channels = nz_channels(msg)?
+    KrakenLedInfo {
+        external: channels.get_cloned(0) ?? []
+        pump_ring: if channels.len() >= 2 { .Some(msg[21] == 0x10) } else { .None }
+        pump_logo: if channels.len() >= 3 { .Some(msg[27] == 0x11) } else { .None }
+    }
+}
+
+/// Request static information without enabling periodic reporting or changing cooling settings.
+pub fn Kraken3Info.read_with(pid: u16, mut io: Transport) -> Kraken3Info needs { Native } fails { Error } {
+    nz_kraken3_query(pid, mut io, false)?
+}
+
+priv fn nz_kraken3_query(pid: u16, mut io: Transport, enable: bool) -> Kraken3Info needs { Native } fails { Error } {
+    let model = nz_model(pid)?
+    if model != .X3 && model != .Z3 && model != .Lcd2023 { fail Error { message: "expected a Kraken X3 or Z3 product ID" } }
+    io.clear()?
+    if model == .X3 {
+        nz_send(mut io, [0x10, 1])?
+        nz_send(mut io, [0x20, 3])?
+    }
+    if enable {
+        nz_send(mut io, [0x70, 2, 1, 0xb8, 1])?
+        nz_send(mut io, [0x70, 1])?
+    }
+    if model == .X3 {
+        let msgs = nz_receive(mut io, [
+            NzReply { cmd: 0x11, sub: 1, minimum: 20 },
+            NzReply { cmd: 0x21, sub: 3, minimum: 15 }
+        ])?
+        return Kraken3Info {
+            firmware_version: nzxt_parse_firm_info(msgs[0])?
+            leds: .Some(nzxt_parse_led_info(pid, msgs[1])?)
+        }
+    }
+    let fw = nzxt_parse_firm_info(nz_request(mut io, [0x10, 1], 20)?)?
+    let lcd = nzxt_parse_lcd_info(nz_request(mut io, [0x30, 1], 27)?)?
+    let info = Kraken3Info { firmware_version: move fw, lcd: .Some(lcd) }
+    if model == .Z3 {
+        info.leds = .Some(nzxt_parse_led_info(pid, nz_request(mut io, [0x20, 3], 15)?)?)
+    }
+    move info
+}
+
+priv fn nz_lcd_rows(lcd: KrakenLcdInfo) -> Vec<Reading> {
+    [reading("LCD Brightness", lcd.brightness, "%"), reading("LCD Orientation", lcd.degrees(), "°")]
+}
+
+priv fn nz_led_rows(leds: KrakenLedInfo) -> Vec<Reading> {
+    let rows: Vec<Reading> = []
+    for i in 0..leds.external.len() {
+        rows.push(reading("LED accessory ${i + 1}", nzxt_accessory_name(leds.external[i]), ""))
+    }
+    if leds.pump_logo is .Some(logo) {
+        rows.push(reading("Pump Logo LEDs", if logo { "detected" } else { "missing" }, ""))
+    }
+    if leds.pump_ring is .Some(ring) {
+        rows.push(reading("Pump Ring LEDs", if ring { "detected" } else { "missing" }, ""))
+    }
+    move rows
+}
+
+priv fn nz_kraken3_rows(info: Kraken3Info) -> Vec<Reading> fails { Error } {
+    let fw = info.firmware_version
+    let rows: Vec<Reading> = [reading("Firmware version", "${fw[0]}.${fw[1]}.${fw[2]}", "")]
+    if info.lcd is .Some(lcd) { rows.append_move(nz_lcd_rows(lcd)) }
+    if info.leds is .Some(leds) {
+        if leds.pump_ring == .Some(false) || leds.pump_logo == .Some(false) {
+            fail Error { message: "missing pump ring or logo" }
+        }
+        rows.append_move(nz_led_rows(leds))
+    }
+    move rows
+}
+
+@derive(Copy, Eq)
+pub enum NzxtDiagnostic { Firmware, Lighting, Lcd }
+
+/// Request one report from the selected cooler, lighting or fan controller.
+pub fn nzxt_diagnose_with(d: Device, mut io: Transport, query: NzxtDiagnostic) -> Vec<Reading> needs { Native } fails { Error } {
+    if d.vendor_id != 0x1e71 { fail Error { message: "expected an NZXT cooler or controller" } }
+    let model = nz_model(d.product_id)?
+    match query {
+        .Firmware => match model {
+            .Kraken2 | .M22 => {
+                let info = Kraken2Info.read_with(d.product_id, mut io)?
+                [reading("Firmware version", info.display_version(), "")]
+            }
+            .Smart | .Grid => nz_v1_info(mut io, true, false)?,
+            _ => {
+                io.clear()?
+                let version: u8 = if model == .Hub { 2 } else { 1 }
+                [nz_firmware(nz_request(mut io, [0x10, version], 20)?)]
+            }
+        }
+        .Lighting if model == .Smart => nz_v1_info(mut io, false, true)?,
+        .Lighting if nz_leds(model) > 0 => {
+            io.clear()?
+            let msg = nz_request(mut io, [0x20, 3], 15)?
+            if model == .X3 || model == .Z3 {
+                return nz_led_rows(nzxt_parse_led_info(d.product_id, msg)?)
+            }
+            nz_accessories(model, msg)?
+        }
+        .Lcd if model == .Z3 || model == .Lcd2023 => {
+            io.clear()?
+            nz_lcd_rows(nzxt_parse_lcd_info(nz_request(mut io, [0x30, 1], 27)?)?)
+        }
+        _ => fail Error { message: "diagnostic unavailable for ${d.description}" }
+    }
+}

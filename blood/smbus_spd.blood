@@ -1,0 +1,115 @@
+// Partial DDR4-family Serial Presence Detect decoder, based on liquidctl.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Copy, Eq, Show)
+pub enum DramDeviceType { Ddr4Sdram, Lpddr4Sdram, Lpddr4xSdram }
+
+pub fn DramDeviceType.description(t: DramDeviceType) -> str {
+    match t {
+        .Ddr4Sdram => "DDR4 SDRAM"
+        .Lpddr4Sdram => "LPDDR4 SDRAM"
+        .Lpddr4xSdram => "LPDDR4X SDRAM"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BaseModuleType { Rdimm, Udimm, SoDimm, Lrdimm }
+
+pub fn BaseModuleType.description(t: BaseModuleType) -> str {
+    match t {
+        .Rdimm => "RDIMM"
+        .Udimm => "UDIMM"
+        .SoDimm => "SO DIMM"
+        .Lrdimm => "LRDIMM"
+    }
+}
+
+/// Partial dumps are accepted. Accessors check for the bytes they need.
+/// This decoder does not validate SPD CRCs.
+pub struct Ddr4Spd {
+    priv bytes: Vec<u8>
+    priv kind: DramDeviceType
+}
+
+pub fn Ddr4Spd.new(data: [u8]) -> Ddr4Spd fails { Error } {
+    if data.len() < 3 { fail Error { message: "missing SPD DRAM device type" } }
+    let kind: DramDeviceType = match data[2] {
+        0x0c => .Ddr4Sdram
+        0x10 => .Lpddr4Sdram
+        0x11 => .Lpddr4xSdram
+        other => fail Error { message: "unsupported SPD DRAM device type $other" }
+    }
+    Ddr4Spd { bytes: data.to_vec(), kind }
+}
+
+pub fn Ddr4Spd.dram_device_type(s: Ddr4Spd) -> DramDeviceType { s.kind }
+
+pub fn Ddr4Spd.spd_bytes_used(s: Ddr4Spd) -> u64 fails { Error } {
+    let n = s.bytes[0] & 15
+    if n > 4 { fail Error { message: "reserved SPD bytes-used code $n" } }
+    n.to_u64() * 128
+}
+
+pub fn Ddr4Spd.spd_bytes_total(s: Ddr4Spd) -> u64 fails { Error } {
+    let n = (s.bytes[0] >> 4) & 7
+    if n > 2 { fail Error { message: "reserved SPD size code $n" } }
+    n.to_u64() * 256
+}
+
+pub fn Ddr4Spd.spd_revision(s: Ddr4Spd) -> (u8, u8) {
+    (s.bytes[1] >> 4, s.bytes[1] & 15)
+}
+
+pub fn Ddr4Spd.module_type(s: Ddr4Spd) -> BaseModuleType fails { Error } {
+    if s.bytes.len() < 4 { fail Error { message: "missing SPD module type" } }
+    match s.bytes[3] {
+        1 => .Rdimm
+        2 => .Udimm
+        3 => .SoDimm
+        4 => .Lrdimm
+        code if code >= 16 => fail Error { message: "hybrid SPD modules are unsupported" }
+        code => fail Error { message: "unknown SPD module type $code" }
+    }
+}
+
+pub fn Ddr4Spd.module_thermal_sensor(s: Ddr4Spd) -> bool fails { Error } {
+    if s.bytes.len() <= 14 { fail Error { message: "missing SPD thermal sensor flag" } }
+    (s.bytes[14] & 0x80) != 0
+}
+
+priv fn spd_manufacturer(s: Ddr4Spd, offset: u64) -> str fails { Error } {
+    if s.bytes.len() < offset + 2 { fail Error { message: "missing SPD manufacturer ID" } }
+    // Mask the parity bit on the JEP106 continuation count.
+    let bank = (s.bytes[offset] & 0x7f).to_u16()
+    let id = (bank << 8) | s.bytes[offset + 1].to_u16()
+    match id {
+        0x002c => "Micron"
+        0x00ad => "SK Hynix"
+        0x00ce => "Samsung"
+        0x0198 => "Kingston"
+        0x029e => "Corsair"
+        0x04cd => "G.SKILL"
+        0x04ef => "Team Group"
+        0x0502 => "Patriot"
+        0x059b => "Crucial"
+        _ => fail Error { message: "unknown SPD manufacturer ID $id" }
+    }
+}
+
+pub fn Ddr4Spd.module_manufacturer(s: Ddr4Spd) -> str fails { Error } {
+    spd_manufacturer(s, 0x140)?
+}
+
+pub fn Ddr4Spd.dram_manufacturer(s: Ddr4Spd) -> str fails { Error } {
+    spd_manufacturer(s, 0x15e)?
+}
+
+pub fn Ddr4Spd.module_part_number(s: Ddr4Spd) -> str fails { Error } {
+    if s.bytes.len() < 0x15d { fail Error { message: "missing SPD part number" } }
+    let field = s.bytes.slice(0x149, 0x15d)
+    let text = field.to_str_ascii() catch {
+        std.Malformed { .. } => fail Error { message: "SPD part number contains non-ASCII bytes" }
+    }
+    text.trim_end()
+}

@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "bounds and endian conversions reject truncated reports" {
+    assert le([9, 0x34, 0x12], 1)? == 0x1234
+    assert be([9, 0x34, 0x12], 1)? == 0x3412
+    assert (try le([1], 0)).is_err()
+    assert (try be([], std.u64.MAX)).is_err()
+    assert fraction_of_byte(0.5)? == 128
+    assert percent_byte(50) == 128
+    assert (try fraction_of_byte(1.1)).is_err()
+    assert (try padded([1,2,3], 2)).is_err()
+}
+
+test "profile sorts, merges repeated temperatures and stops at full speed" {
+    let points: Vec<Point> = [
+        Point { temp: 30, duty: 40 }, Point { temp: 25, duty: 25 },
+        Point { temp: 35, duty: 30 }, Point { temp: 40, duty: 35 },
+        Point { temp: 40, duty: 80 }, Point { temp: 70, duty: 85 }
+    ]
+    let curve = normalize(points, 60)
+    assert curve.len() == 5
+    assert curve[0].temp == 25 && curve[2].duty == 40 && curve[3].duty == 80
+    assert curve[4].temp == 60 && curve[4].duty == 100
+    assert interpolate([Point { temp: 20, duty: 50 }, Point { temp: 22, duty: 51 }], 21) == 50
+    assert interpolate([], 39) == 100
+}
+
+test "RGB, HSV, HSL, hex colors and invalid components" {
+    for s in ["fF7f3f", "0Xff7f3f", "#FF7f3f", "Rgb(255, 127, 63)"] {
+        assert color(s)? == [255, 127, 63]
+    }
+    assert color("Hsv(20, 75, 100)")? == [255, 128, 64]
+    assert color("Hsl(20, 100, 62)")? == [255, 126, 61]
+    for s in ["123","ff00ff99","rgb(1)","rgb(NaN,0,0)","hsv(360,101,0)","hsl(361,0,0)","ff00💧"] {
+        assert (try color(s)).is_err()
+    }
+}
+
+test "catalog round trips and preserves the legacy exception" {
+    let catalog = models()
+    assert catalog.len() == 100
+    for d in catalog {
+        assert model(d.vendor_id, d.product_id, d.driver == "Legacy690Lc") == .Some(d.clone())
+        if d.is_bulk() && model(d.vendor_id, d.product_id, true) is .Some(v) {
+            assert v.driver == "Legacy690Lc"
+        }
+    }
+    assert !accepts("CommanderCore", UsbInfo { interface: 1 })
+    assert !accepts("RgbFusion2", UsbInfo { page: 0xff89, usage: 0x10 })
+    assert !accepts("MpgCooler", UsbInfo { page: 1, usage: 6 })
+}
+
+test "every catalog entry dispatches and disconnects roll back settings" {
+    provide { std.sys.Host, Native } {
+        let opts = Options { unsafe_features: ["experimental_coreliquid_cooler"] }
+        for d in models() {
+            let attempted = false
+            for kind in ["initialize","status"] {
+                let state: Map<str,str> = Map.new()
+                state.insert("prior", "42")
+                let io = Transport {}
+                let a = Action { kind: kind.clone() }
+                if (try d.execute_with(mut io, a, opts, mut state)) is .Err(e) {
+                    assert !e.message.contains("unknown USB driver")
+                    assert state.len() == 1 && (state.get("prior") ?? "") == "42"
+                    attempted = true
+                }
+            }
+            assert attempted
+        }
+    }
+}
+
+test "USB opt-ins and length limits before transfers" {
+    provide { std.sys.Host, Native } {
+        let d = Device { driver: "MpgCooler", product_id: 0xca02 }
+        let msg = try d.with_usb_transport(Options {}) { mut io => io.read(32)? }
+        assert msg.is_err()
+        let o = Options { unsafe_features: ["usb_raw"] }
+        let blocked = try d.with_usb_transport(o) { mut io => io.read(32)? }
+        assert blocked.is_err()
+        let io = Transport {}
+        assert (try io.read(std.u64.MAX)).is_err()
+        assert (try io.feature(1, 65536)).is_err()
+        assert (try io.input(0, 0)).is_err()
+        assert (try io.write([])).is_err()
+        assert (try io.send_feature([])).is_err()
+    }
+}
+
+test "locked JSON store is atomic and typed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("liquidrs")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = RuntimeStorage { path: "${tmp.path()}/test.json" }
+        let initial: u64 = 42
+        assert store.get("counter", initial)? == 42
+        store.store("counter", initial)?
+        assert store.get("counter", 0u64)? == 42
+        assert store.get("counter", "missing")? == "missing"
+        let (before, after) = store.load_store("count", 0u64) { n => n + 1 }?
+        assert before == 0 && after == 1
+        let failed = try store.transaction() { mut state =>
+            save(mut state, "counter", 99u64)
+            fail Error { message: "rollback" }
+        }
+        assert failed.is_err()
+        assert store.get("counter", 0u64)? == 42
+    }
+}

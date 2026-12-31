@@ -1,0 +1,171 @@
+// NVIDIA RGB controllers. PCI GPU and subsystem IDs from liquidctl nvidia.py.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const SMBUS_EVGA: u16 = 0x3842
+priv const SMBUS_ASUS: u16 = 0x1043
+
+priv fn smbus_gpu_name(vendor: u16, gpu: u16, board: u16) -> Option<str> {
+    let boards: Vec<(u16, u16, u16, str)> = [
+        (SMBUS_EVGA, 0x1b81, 0x6276, "EVGA GTX 1070 FTW"),
+        (SMBUS_EVGA, 0x1b81, 0x6274, "EVGA GTX 1070 FTW DT Gaming"),
+        (SMBUS_EVGA, 0x1b81, 0x6278, "EVGA GTX 1070 FTW Hybrid"),
+        (SMBUS_EVGA, 0x1b82, 0x6775, "EVGA GTX 1070 Ti FTW2"),
+        (SMBUS_EVGA, 0x1b80, 0x6286, "EVGA GTX 1080 FTW"),
+        (SMBUS_ASUS, 0x1c81, 0x85d8, "ASUS Strix GTX 1050 OC"),
+        (SMBUS_ASUS, 0x1c82, 0x85cd, "ASUS Strix GTX 1050 Ti OC"),
+        (SMBUS_ASUS, 0x1c82, 0x85d1, "ASUS Strix GTX 1050 Ti OC"),
+        (SMBUS_ASUS, 0x1c03, 0x85a4, "ASUS Strix GTX 1060 6GB"),
+        (SMBUS_ASUS, 0x1c03, 0x85ac, "ASUS Strix GTX 1060 OC 6GB"),
+        (SMBUS_ASUS, 0x1b81, 0x8598, "ASUS Strix GTX 1070"),
+        (SMBUS_ASUS, 0x1b81, 0x8599, "ASUS Strix GTX 1070 OC"),
+        (SMBUS_ASUS, 0x1b82, 0x861d, "ASUS Strix GTX 1070 Ti"),
+        (SMBUS_ASUS, 0x1b82, 0x861e, "ASUS Strix GTX 1070 Ti Advanced"),
+        (SMBUS_ASUS, 0x1b80, 0x8592, "ASUS Strix GTX 1080"),
+        (SMBUS_ASUS, 0x1b80, 0x85aa, "ASUS Strix GTX 1080 Advanced"),
+        (SMBUS_ASUS, 0x1b80, 0x85f9, "ASUS Strix GTX 1080 OC"),
+        (SMBUS_ASUS, 0x1b06, 0x85eb, "ASUS Strix GTX 1080 Ti"),
+        (SMBUS_ASUS, 0x1b06, 0x85f1, "ASUS Strix GTX 1080 Ti"),
+        (SMBUS_ASUS, 0x1b06, 0x85ea, "ASUS Strix GTX 1080 Ti OC"),
+        (SMBUS_ASUS, 0x1b06, 0x85e4, "ASUS Strix GTX 1080 Ti OC"),
+        (SMBUS_ASUS, 0x2187, 0x874f, "ASUS Strix GTX 1650 Super OC"),
+        (SMBUS_ASUS, 0x21c4, 0x8752, "ASUS Strix GTX 1660 Super OC"),
+        (SMBUS_ASUS, 0x2182, 0x86a5, "ASUS Strix GTX 1660 Ti OC"),
+        (SMBUS_ASUS, 0x1f47, 0x8703, "ASUS Strix RTX 2060 Super Evo Advanced"),
+        (SMBUS_ASUS, 0x1f06, 0x8730, "ASUS Strix RTX 2060 Super"),
+        (SMBUS_ASUS, 0x1f06, 0x86fc, "ASUS Strix RTX 2060 Super Advanced"),
+        (SMBUS_ASUS, 0x1f06, 0x86fb, "ASUS Strix RTX 2060 Super OC"),
+        (SMBUS_ASUS, 0x1e89, 0x8775, "ASUS Strix RTX 2060 Evo OC"),
+        (SMBUS_ASUS, 0x1f08, 0x86d3, "ASUS Strix RTX 2060 Evo"),
+        (SMBUS_ASUS, 0x1f08, 0x868e, "ASUS Strix RTX 2060 OC"),
+        (SMBUS_ASUS, 0x1ec7, 0x86ff, "ASUS Strix RTX 2070 Super Advanced"),
+        (SMBUS_ASUS, 0x1e84, 0x8707, "ASUS Strix RTX 2070"),
+        (SMBUS_ASUS, 0x1e84, 0x8728, "ASUS Strix RTX 2070 Super Advanced"),
+        (SMBUS_ASUS, 0x1e84, 0x8706, "ASUS Strix RTX 2070 Super Advanced"),
+        (SMBUS_ASUS, 0x1e84, 0x8727, "ASUS Strix RTX 2070 Super OC"),
+        (SMBUS_ASUS, 0x1e84, 0x8729, "ASUS Strix RTX 2070 Super OC"),
+        (SMBUS_ASUS, 0x1f07, 0x8671, "ASUS Strix RTX 2070 Advanced"),
+        (SMBUS_ASUS, 0x1f07, 0x8670, "ASUS Strix RTX 2070 OC"),
+        (SMBUS_ASUS, 0x1e81, 0x8712, "ASUS Strix RTX 2080 Super Advanced"),
+        (SMBUS_ASUS, 0x1e81, 0x8711, "ASUS Strix RTX 2080 Super OC"),
+        (SMBUS_ASUS, 0x1e87, 0x865f, "ASUS Strix RTX 2080 OC"),
+        (SMBUS_ASUS, 0x1e04, 0x8687, "ASUS Strix RTX 2080 Ti"),
+        (SMBUS_ASUS, 0x1e07, 0x866a, "ASUS Strix RTX 2080 Ti OC"),
+        (SMBUS_ASUS, 0x2489, 0x87c6, "ASUS TUF RTX 3060 Ti OC"),
+    ]
+    for entry in boards {
+        let (maker, device, subsystem, name) = entry
+        if vendor == maker && gpu == device && board == subsystem { return .Some(name.clone()) }
+    }
+    .None
+}
+
+priv fn smbus_asus_signature(mut io: SmbusConnection) -> bool needs { I2c } {
+    (io.read_byte_data(0x20) ?? 0) == 0x15 && (io.read_byte_data(0x21) ?? 0) == 0x89
+}
+
+priv fn smbus_gpu(bus: SmbusAdapter, o: Options, f: Filter) -> Vec<Device> needs { I2c } fails { Error } {
+    if bus.parent_vendor != .Some(0x10de) { return [] }
+    let .Some(desc) = bus.description else { return [] }
+    if !desc.starts_with("NVIDIA i2c adapter 1 ") { return [] }
+    let .Some(vendor) = bus.parent_subsystem_vendor else { return [] }
+    let .Some(product) = bus.parent_subsystem_device else { return [] }
+    let .Some(gpu) = bus.parent_device else { return [] }
+    let .Some(name) = smbus_gpu_name(vendor, gpu, product) else { return [] }
+    let d = Device {
+        vendor_id: vendor, product_id: product, experimental: name.contains("experimental")
+        description: name.clone(), bus: bus.name(), address: "0x49"
+        driver: if vendor == SMBUS_EVGA { "EvgaPascal" } else { "RogTuring" }
+    }
+    if vendor == SMBUS_EVGA { return [move d] }
+
+    // Filter before any transaction, except when counting global device indices.
+    let candidates: Vec<u8> = [0x29, 0x2a, 0x60]
+    if f.device.is_none() {
+        let include = for address in candidates {
+            d.address = smbus_address(address)
+            if f.matches(d) { break true }
+        } else { false }
+        if !include { return [] }
+    }
+    if !o.unsafe_features.contains("smbus") {
+        d.address = "0xffff"
+        return [move d]
+    }
+
+    for address in candidates {
+        let fd = I2c.open(bus.number, address)
+        // Linux EBUSY means a kernel driver already owns this address.
+        if fd == -16 { continue }
+        if fd < 0 { fail Error { message: "opening /dev/${bus.name()} at ${smbus_address(address)} (errno ${-fd})" } }
+        let io = SmbusConnection { fd, writable: false }
+        defer SmbusConnection.close(move io)
+        if smbus_asus_signature(mut io) {
+            d.address = smbus_address(address)
+            return [move d]
+        }
+    }
+    []
+}
+
+priv struct GpuMode { priv name: str, priv code: u8, priv rgb: bool }
+
+priv fn smbus_modes(asus: bool) -> Vec<GpuMode> {
+    let modes: Vec<GpuMode> = [
+        GpuMode { name: "Off", code: 0, rgb: false },
+        GpuMode { name: "Fixed", code: 1, rgb: true },
+        GpuMode { name: "Breathing", code: if asus { 2 } else { 5 }, rgb: true },
+        GpuMode { name: "Rainbow", code: if asus { 4 } else { 2 }, rgb: false },
+    ]
+    if asus { modes.push(GpuMode { name: "Flash", code: 3, rgb: true }) }
+    move modes
+}
+
+priv fn smbus_gpu_run(mut io: SmbusConnection, driver: str, a: Action, o: Options) -> Vec<Reading> needs { I2c } fails { Error } {
+    let asus = driver == "RogTuring"
+    let red: u8 = if asus { 4 } else { 9 }
+    let reg = red + 3
+    let modes = smbus_modes(asus)
+    if a.kind == "status" {
+        let code = io.read_byte_data(reg)?
+        let rgb: Vec<u8> = [0, 0, 0]
+        if asus || code == 1 || code == 5 {
+            for i in 0..3u64 { rgb[i] = io.read_byte_data(red + i.to_u8())? }
+            // ASUS encodes off as black in an ordinary mode.
+            if asus && rgb == [0, 0, 0] { code = 0 }
+        }
+        for mode in modes {
+            if mode.code == code {
+                let status: Vec<Reading> = [reading("Mode", mode.name, "")]
+                if mode.rgb { status.push(reading("Color", std.enc.hex_str(rgb), "")) }
+                return move status
+            }
+        }
+        fail Error { message: "unknown GPU RGB mode" }
+    }
+    if a.kind != "color" { fail Error { message: "unsupported GPU operation" } }
+    for mode in modes {
+        if !std.text.eq_ignore_ascii_case(mode.name, a.mode) { continue }
+        let rgb: Vec<u8> = []
+        let value = mode.code
+        if asus && value == 0 {
+            value = 1
+            rgb = [0, 0, 0]
+        } else if mode.rgb {
+            if a.colors.is_empty() || a.colors[0].len() != 3 { fail Error { message: "GPU mode requires one color" } }
+            rgb = a.colors[0].clone()
+        }
+        io.write_byte_data(reg, value)?
+        for i in 0..rgb.len() { io.write_byte_data(red + i.to_u8(), rgb[i])? }
+        if o.non_volatile {
+            if asus {
+                io.write_byte_data(0x0e, 1)?
+            } else {
+                // EVGA saves the value without acknowledging this write.
+                io.write_byte_data(0x23, 0xe5) catch { Error { .. } => return [] }
+            }
+        }
+        return []
+    }
+    fail Error { message: "invalid GPU RGB mode" }
+}

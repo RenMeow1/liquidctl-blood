@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Read a discovered Kraken X or M cooler without changing its speed settings.
+pub fn Kraken2Info.read(d: Device) -> Kraken2Info needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "Kraken2" { fail Error { message: "expected a Kraken2" } }
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    Kraken2Info.read_with(d.product_id, mut io)?
+}
+
+/// Request the display, LED and firmware details supported by this Kraken.
+pub fn Kraken3Info.read(d: Device) -> Kraken3Info needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "KrakenX3" && d.driver != "KrakenZ3" { fail Error { message: "expected a Kraken X3 or Z3" } }
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    Kraken3Info.read_with(d.product_id, mut io)?
+}
+
+/// Read one NZXT diagnostic report without initializing the device.
+pub fn nzxt_diagnose(d: Device, query: NzxtDiagnostic) -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    if d.vendor_id != 0x1e71 { fail Error { message: "expected an NZXT cooler or controller" } }
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    nzxt_diagnose_with(d, mut io, query)?
+}
+
+/// Use a fixed action for a sustained target with a thermal limit.
+/// An instantaneous speed change lasts only until the next firmware update to the curve.
+pub fn Device.set_kraken2_instantaneous_speed(d: Device, channel: str, duty: u8) needs { Native, std.sys.Fs } fails { Error } {
+    nz_validate_instantaneous(d, channel, duty)?
+    let handle = connect(d)?
+    defer Native.close(handle)
+    let io = Transport { handle }
+    kraken2_instantaneous_speed(d, mut io, channel, duty)?
+}

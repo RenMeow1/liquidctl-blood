@@ -1,0 +1,130 @@
+// Captured status payloads from liquidctl/tests/test_aquacomputer.py.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const AQUA_D5NEXT_REPORT: str = "0100030dcb597c00010000006403ff00000051000004dc14000001e0007a98af00000000ffff000041a803c169000001481acaa3465cb804b401f40000005213887fff7fff7fff7fff7fff7fff7fff000000000000000009d27fff00007fff01f404b400200026016d006300000004b200d7010207b80000000000098d083a098a083a00060001000000000000000000000000011a24015e27101d4cffbf"
+priv const AQUA_FARBWERK360_REPORT: str = "01000141bbde9203e80000006403fe000000110000001a150000005f0008ae3e00000023bfc8c01aa20effd6a0e8a3915aec0a3c0a470a6f09f814507fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff0000000000000000000000000000000001f901fa0006000000030000004300000000000a032400000000000000002710271027102710271003e8000003e8000003e8000003e800000000000000000000000000010002000101040006"
+priv const AQUA_OCTO_REPORT: str = "0100023a92c9ea03e80001006503fb000000010000010db4000000c5003c3ea401000200000000000000000000000000059edcffdcffddffdda7a65bf80ac60acf0b150d600ec87fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff0300000000000000000000000000000004b9000300030000055d04b9000100010000000008138804b9015e006702400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000213b04b90002000200000000080000000003e8055d0000000003e800000000000003e800000000000003e800000000000003e800000000000003e800000000000003e800000000000003e8213b0000000003e827100000000003e82710000000000000000012041286271027109820"
+priv const AQUA_QUADRO_REPORT: str = "0100035b72ff4000010000006504080000000100000013c5000000910032cbb00000000000000000ffd5ffd69b54ffd8a6fd5b977fff7fff06517fff09597fff7fff7fff7fff7fff7fff7fff7fff7fff7fff7fff13887fff7fff7fff0300000000000000000000000300000004b9000000000000000000000000000000271004b900000000000000000805bb04b900000000016400000015e004b90000000000000000080000000003e800000000000003e827100000000003e805bb0000000003e815e00000000003e82710000a0000000e000000002710ff000001"
+
+test "Aquacomputer identity and sensors from captured periodic reports" {
+    provide { Native, std.sys.Host } {
+        let cases: Vec<(u16, str, u16, str, u64, Reading)> = [
+            (AQUA_D5, AQUA_D5NEXT_REPORT, 1023, "03531-22908", 12, reading("Pump speed", 1976i64, "rpm")),
+            (AQUA_FARBWERK_360, AQUA_FARBWERK360_REPORT, 1022, "16827-56978", 5, reading("Soft. Sensor 1", 52.0f64, "°C")),
+            (AQUA_OCTO, AQUA_OCTO_REPORT, 1019, "14994-51690", 37, reading("Fan 2 speed", 576i64, "rpm")),
+            (AQUA_QUADRO, AQUA_QUADRO_REPORT, 1032, "23410-65344", 20, reading("Fan 3 speed", 356i64, "rpm")),
+        ]
+        for item in cases {
+            let (id, payload, firmware, serial, count, expected) = item
+            let d = Device { driver: "Aquacomputer", product_id: id }
+            let data = std.enc.hex_decode_vec(payload)?
+            let io = Transport { replies: [data.clone(), move data] }
+            let info = AquacomputerInfo.read(d, mut io)?
+            assert info.firmware_version == firmware
+            assert info.serial_number == serial
+            let rows = aqua_run(id, mut io, Action { kind: "status" }, .None)?
+            assert rows.len() == count
+            assert rows.contains(expected)
+            if id == AQUA_QUADRO {
+                assert rows.contains(reading("Soft. Sensor 13", 50.0f64, "°C"))
+                assert rows.contains(reading("Flow sensor", 0i64, "dL/h"))
+            }
+            assert io.writes.is_empty()
+        }
+    }
+}
+
+test "Farbwerk skips disconnected channels and refuses speed commands" {
+    provide { Native, std.sys.Host } {
+        let data = Vec.zeroed_u8(0xb6)
+        data[0] = 1
+        data.copy_from_slice(0x2f, [0x7f, 0xff, 0x09, 0xc4, 0x7f, 0xff, 0x7f, 0xff], 0, 8)
+        let io = Transport { replies: [move data] }
+        let rows = aqua_run(AQUA_FARBWERK, mut io, Action { kind: "status" }, .None)?
+        assert rows == [reading("Sensor 2", 25.0f64, "°C")]
+        let fixed = Action { kind: "fixed", channel: "fan1", duty: 50 }
+        assert (try aqua_run(AQUA_FARBWERK, mut io, fixed, .None)).is_err()
+        assert (try aqua_run(AQUA_FARBWERK_360, mut io, fixed, .None)).is_err()
+        assert io.writes.is_empty()
+    }
+}
+
+test "Aquacomputer PWM preserves all unrelated settings and updates CRC-16/USB" {
+    provide { Native, std.sys.Host } {
+        assert aqua_crc16_usb("123456789") == 0xb4c8
+        // Reference CRCs were computed separately using the unreflected polynomial 0x8005.
+        let cases: Vec<(u16, str, u64, u64, u16, u16)> = [
+            (AQUA_D5, "pump", 0x96, 809, 0x9d46, 0x2c62),
+            (AQUA_OCTO, "fan8", 0x2ad, 1631, 0x4373, 0x38da),
+            (AQUA_QUADRO, "fan2", 0x8b, 961, 0x0102, 0xf69f),
+        ]
+        for item in cases {
+            let (id, channel, offset, size, before, after) = item
+            let d = Device { driver: "Aquacomputer", product_id: id }
+            let report: Vec<u8> = Vec.filled(size, 0xaa)
+            report[0] = 3
+            report.put_u16_be(size - 2, before)
+            let io = Transport { replies: [report.clone(), report.clone()] }
+            assert aquacomputer_control_report(d, mut io, Options {})? == report
+            assert io.writes.is_empty()
+            let fixed = Action { kind: "fixed", channel: channel.clone(), duty: 84 }
+            let _ = aqua_run(id, mut io, fixed, .None)?
+            report.copy_from_slice(offset, [0, 32, 208], 0, 3)
+            report.put_u16_be(size - 2, after)
+            assert io.writes.len() == 1
+            assert io.writes[0] == report
+        }
+    }
+}
+
+test "Aquacomputer refuses corrupted reports and invalid channels before any writes" {
+    provide { Native, std.sys.Host } {
+        let data: Vec<u8> = Vec.filled(809, 0xaa)
+        data[0] = 3
+        data.put_u16_be(807, 0x9d46)
+        data[24] ^= 1
+        let wrong = std.enc.hex_decode_vec(AQUA_D5NEXT_REPORT)?
+        wrong[0] = 3
+        let io = Transport { replies: [
+            wrong.clone(), move wrong, [1], Vec.filled(808, 3), Vec.filled(809, 2), move data,
+        ] }
+        assert (try aqua_run(AQUA_D5, mut io, Action { kind: "initialize" }, .None)).is_err()
+        assert (try aqua_run(AQUA_D5, mut io, Action { kind: "status" }, .None)).is_err()
+        assert (try aqua_run(AQUA_D5, mut io, Action { kind: "status" }, .None)).is_err()
+        let fixed = Action { kind: "fixed", channel: "pump", duty: 60 }
+        for _ in 0..3 { assert (try aqua_run(AQUA_D5, mut io, fixed, .None)).is_err() }
+        assert (try aqua_run(AQUA_D5, mut io, Action { kind: "fixed", channel: "fan1" }, .None)).is_err()
+        assert (try aqua_run(AQUA_QUADRO, mut io, Action { kind: "fixed", channel: "fan5" }, .None)).is_err()
+        assert io.writes.is_empty()
+    }
+}
+
+test "Aquacomputer hwmon uses kernel PWM and supports missing virtual sensors" {
+    provide { Native, std.sys.MemFs } {
+        let inputs: Vec<(str, u64)> = [
+            ("temp1_input", 25100), ("temp2_input", 50000),
+            ("fan1_input", 1976), ("fan2_input", 365),
+            ("power1_input", 2580000), ("power2_input", 380000),
+            ("curr1_input", 210), ("curr2_input", 30),
+            ("in0_input", 12020), ("in1_input", 12040), ("in2_input", 5000),
+            ("pwm1", 0), ("pwm1_enable", 0),
+        ]
+        std.sys.Fs.make_dir_all("hwmon")?
+        for entry in inputs {
+            let (name, value) = entry
+            std.sys.write_text("hwmon/$name", "$value\n")?
+        }
+        let io = Transport {}
+        let rows = aqua_run(AQUA_D5, mut io, Action { kind: "status" }, .Some("hwmon"))?
+        assert rows.len() == 11
+        assert rows[1] == reading("Soft. Sensor 1", 50.0f64, "°C")
+        assert rows[2] == reading("Pump speed", 1976i64, "rpm")
+        assert rows[10] == reading("+5V voltage", 5.0f64, "V")
+        let fixed = Action { kind: "fixed", channel: "pump", duty: 84 }
+        let _ = aqua_run(AQUA_D5, mut io, fixed, .Some("hwmon"))?
+        assert hwmon("hwmon", "pwm1")? == 214
+        assert hwmon("hwmon", "pwm1_enable")? == 1
+        assert io.writes.is_empty()
+    }
+}

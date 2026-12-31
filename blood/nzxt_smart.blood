@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn nz_indices(channel: str, prefix: str, count: u64) -> Vec<u64> fails { Error } {
+    let indices: Vec<u64> = []
+    if channel == "sync" {
+        for i in 0..count { indices.push(i) }
+    } else {
+        if !channel.starts_with(prefix) { fail Error { message: "unknown $prefix channel $channel" } }
+        let n = std.num.parse_u64(channel[prefix.len()..channel.len()]) ?? 0
+        if n == 0 || n > count { fail Error { message: "unknown $prefix channel $channel" } }
+        indices.push(n - 1)
+    }
+    move indices
+}
+
+priv fn nz_mode(v: u8) -> Option<str> fails { Error } {
+    match v {
+        0 => .None,
+        1 => .Some("DC"),
+        2 => .Some("PWM"),
+        _ => fail Error { message: "invalid fan mode $v" }
+    }
+}
+
+priv fn nz_smart(model: NzModel, mut io: Transport, a: Action, path: Option<str>) -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    let v1 = model == .Smart || model == .Grid
+    let count = nz_fans(model)
+    let rows: Vec<Reading> = []
+    match a.kind {
+        "initialize" if v1 => {
+            if path.is_none() {
+                io.write(padded([1, 0x5c], 65)?)?
+                io.write(padded([1, 0x5d], 65)?)?
+                io.clear()?
+            }
+            return nz_v1_info(mut io, true, model == .Smart)?
+        }
+        "initialize" => {
+            io.clear()?
+            if count > 0 && (path.is_none() || model == .Hub) {
+                nz_send(mut io, [0x60, 2, 1, 0xe8, 1, 1, 0xe8, 1])?
+                if model == .Hub { nz_send(mut io, [0x66, 1])? } else { nz_send(mut io, [0x60, 3])? }
+            }
+            let version: u8 = if model == .Hub { 2 } else { 1 }
+            nz_send(mut io, [0x10, version])?
+            nz_send(mut io, [0x20, 3])?
+            let expected: Vec<NzReply> = [NzReply { cmd: 0x11, sub: version, minimum: 20 }]
+            if nz_leds(model) > 0 { expected.push(NzReply { cmd: 0x21, sub: 3, minimum: 15 }) }
+            let reports = nz_receive(mut io, expected)?
+            rows.push(nz_firmware(reports[0]))
+            if reports.len() > 1 { rows.append_move(nz_accessories(model, reports[1])?) }
+        }
+        "fixed" => {
+            if count == 0 { fail Error { message: "no controllable fan channels" } }
+            let indices = nz_indices(a.channel, "fan", count)?
+            for i in indices {
+                if v1 {
+                    io.write(padded([2, 0x4d, i.to_u8(), 0, a.duty], 65)?)?
+                } else {
+                    let msg: Vec<u8> = [0x62, 1, 1 << i.to_u8(), 0, 0, 0, 0, 0]
+                    msg[i + 3] = a.duty
+                    nz_send(mut io, msg)?
+                }
+            }
+        }
+        "status" if model == .Rgb2023 => rows.push(reading("ARGB Channels: 3", "", "")),
+        "status" if count == 0 => return [],
+        "status" => {
+            if path is .Some(dir) && model != .H1 && model != .Hub {
+                rows = nz_fan_hwmon(dir, count, v1)?
+            } else if v1 {
+                return nz_v1_status(mut io, count)?
+            } else {
+                io.clear()?
+                let h1 = model == .H1
+                let msg = nz_fan_report(mut io, model)?
+                for i in 0..count {
+                    let n = i + 1
+                    let speed = if h1 { 23 + 5 * i } else { 24 + 2 * i }
+                    let duty = if h1 { 25 + 5 * i } else { 40 + i }
+                    let mode = if h1 { 21 + i } else { 16 + i }
+                    rows.push(reading("Fan $n speed", le(msg, speed)?, "rpm"))
+                    rows.push(reading("Fan $n duty", msg[duty], "%"))
+                    rows.push(reading("Fan $n control mode", nz_mode(msg[mode])?, ""))
+                }
+                if h1 { rows.push(reading("Pump speed", le(msg, 17)?, "rpm")) }
+                else { rows.push(reading("Noise level", msg[56], "dB")) }
+            }
+        }
+        _ => fail Error { message: "unsupported controller operation" }
+    }
+    if !v1 { rows.sort_by { left, right => std.text.cmp(left.key, right.key) } }
+    move rows
+}
+
+priv fn nz_fan_hwmon(dir: str, count: u64, v1: bool) -> Vec<Reading> needs { std.sys.Fs } fails { Error } {
+    let rows: Vec<Reading> = []
+    for n in 1..=count {
+        rows.push(reading("Fan $n speed", hwmon(dir, "fan${n}_input")?, "rpm"))
+        if v1 {
+            rows.push(reading("Fan $n voltage", hwmon(dir, "in${n - 1}_input")?.to_f64() / 1000.0, "V"))
+            rows.push(reading("Fan $n current", hwmon(dir, "curr${n}_input")?.to_f64() / 1000.0, "A"))
+        } else {
+            rows.push(reading("Fan $n duty", hwmon(dir, "pwm$n")?.to_f64() * 100.0 / 255.0, "%"))
+        }
+        let mode = match hwmon(dir, "pwm${n}_mode")? {
+            0 => "DC",
+            1 => "PWM",
+            v => fail Error { message: "unknown fan mode $v" }
+        }
+        rows.push(reading("Fan $n control mode", mode, ""))
+    }
+    move rows
+}
+
+priv fn nz_v1_status(mut io: Transport, count: u64) -> Vec<Reading> needs { Native } fails { Error } {
+    io.clear()?
+    let fans: Vec<Vec<Reading>> = Vec.filled(count, [])
+    let noise: u32 = 0
+    for _ in 0..count {
+        let m = io.read_min(21, 16)?
+        let i = (m[15] >> 4).to_u64()
+        if i >= count { fail Error { message: "invalid NZXT fan index $i" } }
+        let n = i + 1
+        fans[i] = [
+            reading("Fan $n speed", be(m, 3)?, "rpm"),
+            reading("Fan $n voltage", m[7].to_f64() + m[8].to_f64() / 100.0, "V"),
+            reading("Fan $n current", m[9].to_f64() + m[10].to_f64() / 100.0, "A"),
+            reading("Fan $n control mode", nz_mode(m[15] & 3)?, "")
+        ]
+        noise += m[1].to_u32()
+    }
+    let rows: Vec<Reading> = []
+    for fan in move fans { rows.append_move(move fan) }
+    rows.push(reading("Noise level", std.f64.round_ties_even(noise.to_f64() / count.to_f64()).to_u32(), "dB"))
+    move rows
+}
+
+priv fn nz_fan_report(mut io: Transport, model: NzModel) -> Vec<u8> needs { Native } fails { Error } {
+    for _ in 0..12u64 {
+        let m = io.read_min(64, 2)?
+        let matches = match model {
+            .H1 => m[0] == 0x75 && m[1] == 2,
+            .Hub => m[0] == 0x67 && (m[1] == 1 || m[1] == 2),
+            _ => m[0] == 0x67 && m[1] == 2
+        }
+        if matches {
+            let minimum: u64 = if model == .H1 { 31 } else { 57 }
+            if m.len() < minimum { fail Error { message: "truncated NZXT fan report" } }
+            return move m
+        }
+    }
+    fail Error { message: "NZXT controller did not return fan status" }
+}
+
+priv fn nz_v1_info(mut io: Transport, version: bool, leds: bool) -> Vec<Reading> needs { Native } fails { Error } {
+    let m = io.read_min(21, if leds { 18 } else { 15 })?
+    let rows: Vec<Reading> = []
+    if version { rows.push(reading("Firmware version", "${m[11]}.${m[14]}", "")) }
+    if leds {
+        rows.push(reading("LED accessories", m[17], ""))
+        if m[17] > 0 {
+            let kind = m[16] >> 3
+            if kind > 1 { fail Error { message: "unknown LED accessory type" } }
+            let size: u16 = if kind == 0 { 10 } else { 8 }
+            rows.push(reading("LED accessory type", if kind == 0 { "HUE+ Strip" } else { "Aer RGB" }, ""))
+            rows.push(reading("LED count (total)", m[17].to_u16() * size, ""))
+        }
+    }
+    move rows
+}

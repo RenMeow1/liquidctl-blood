@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Read a diagnostic from a discovered cooler without running initialization.
+pub fn coolers_diagnose(d: Device, query: CoolerDiagnostic) -> Vec<Reading>
+    needs { Native, std.sys.Fs } fails { Error } {
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    coolers_diagnose_with(d, mut io, query)?
+}
+
+priv fn connect_aura(d: Device) -> u64 needs { Native, std.sys.Fs } fails { Error } {
+    if d.driver != "AuraLed" { fail Error { message: "expected an ASUS Aura LED controller" } }
+    connect(d)?
+}
+
+/// Finish a manually prepared color sequence on a discovered ASUS Aura controller.
+pub fn Device.end_aura_color_sequence_live(d: Device) needs { Native, std.sys.Fs } fails { Error } {
+    let h = connect_aura(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    d.end_aura_color_sequence(mut io)?
+}
+
+/// Reset both LED buses on a discovered ASUS Aura controller.
+pub fn Device.reset_aura_channels_live(d: Device) needs { Native, std.sys.Fs } fails { Error } {
+    let h = connect_aura(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    d.reset_aura_channels(mut io)?
+}
+
+/// Disable one Aura channel, numbered 1 through 4, using experimental direct mode.
+pub fn Device.disable_aura_channel_live(d: Device, channel: u8) needs { Native, std.sys.Fs } fails { Error } {
+    if channel < 1 || channel > 4 { fail Error { message: "expected Aura channel 1 through 4" } }
+    let h = connect_aura(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    d.disable_aura_channel(mut io, channel)?
+}
+
+test "Live Aura controls reject wrong drivers and out-of-range channels before connecting" {
+    provide { Native, std.sys.Host } {
+        let cooler = Device { driver: "AsusRyujin" }
+        assert (try cooler.reset_aura_channels_live()).is_err()
+        assert (try cooler.end_aura_color_sequence_live()).is_err()
+        assert (try cooler.disable_aura_channel_live(2)).is_err()
+        let aura = Device { driver: "AuraLed" }
+        assert (try aura.disable_aura_channel_live(0)).is_err()
+        assert (try aura.disable_aura_channel_live(5)).is_err()
+    }
+}

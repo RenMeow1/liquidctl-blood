@@ -1,0 +1,129 @@
+// Corsair USB HID controllers, derived from liquidctl by Jonas Malaco,
+// Marshall Asch, ParkerMc, Roberto Marques, Serphentas and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Single-purpose requests. Port and probe arguments start at one.
+@derive(Copy, Eq)
+pub enum CorsairDiagnostic {
+    Firmware
+    Bootloader
+    Speeds
+    Temperatures
+    FanSpeed(u8)
+    Temperature(u8)
+    MaximumFanSpeed
+}
+
+/// Query a controller without initializing it. Commander Core wakes briefly
+/// and returns to hardware mode. Pro firmware queries need direct access if
+/// bound to hwmon. A Hydro Platinum firmware read advances the stored sequence.
+pub fn corsair_diagnose_with(d: Device, mut io: Transport, q: CorsairDiagnostic, o: Options, mut state: Map<str, str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    match d.driver {
+        "CommanderCore" => {
+            let kind = match q {
+                .Firmware => "firmware"
+                .Speeds => "speeds"
+                .Temperatures => "temperatures"
+                _ => fail Error { message: "unsupported Commander Core diagnostic" }
+            }
+            corsair_core(d, mut io, Action { kind: move kind })?
+        }
+        "CommanderPro" => [corsair_pro_diagnose(d, mut io, q, o)?]
+        "Coolit" => {
+            let seq: u8 = 1
+            match q {
+                .Firmware => [coolit_firmware(mut io, mut seq)?]
+                .MaximumFanSpeed => [reading("Maximum fan speed", coolit_max(mut io, mut seq)?, "rpm")]
+                _ => fail Error { message: "unsupported CoolIT diagnostic" }
+            }
+        }
+        "HydroPlatinum" if q == .Firmware => {
+            let b = platinum_send(mut io, mut state, 0, .Some(255), [])?
+            [corsair_firmware(b[2], b[3])]
+        }
+        _ => fail Error { message: "diagnostic unsupported by ${d.driver}" }
+    }
+}
+
+/// Dispatch one validated request. Use Device.execute_with for validation and
+/// to commit the new state only after the entire operation succeeds.
+pub fn corsair_run(d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    match d.driver {
+        "CommanderCore" => corsair_core(d, mut io, a)?
+        "CommanderPro" => corsair_pro(d, mut io, a, o, mut state)?
+        "Coolit" => coolit_run(mut io, a, o, mut state)?
+        "HydroPlatinum" => platinum_run(d, mut io, a, o, mut state)?
+        _ => fail Error { message: "unsupported Corsair driver ${d.driver}" }
+    }
+}
+
+priv fn corsair_firmware(version: u8, patch: u8) -> Reading {
+    reading("Firmware version", "${version >> 4}.${version & 15}.$patch", "")
+}
+
+priv fn corsair_channels(name: str, prefix: str, all: str, count: u64) -> Vec<u64> fails { Error } {
+    let chosen: Vec<u64> = []
+    for i in 0..count {
+        if name == all || name == "$prefix${i + 1}" { chosen.push(i) }
+    }
+    if chosen.is_empty() {
+        fail Error { message: "unknown channel $name, use $all or ${prefix}1 through $prefix$count" }
+    }
+    move chosen
+}
+
+// Both cooler protocols rewrite siblings. Use full duty only for new channels.
+// Malformed saved settings must fail before writing to the controller.
+@derive(std.Json)
+priv struct CorsairFan {
+    duty: u8 = 100
+    points: Vec<Point> = []
+}
+
+priv fn corsair_saved<T: std.Json + std.Clone>(state: Map<str, str>, key: str, fallback: T) -> T fails { Error } {
+    let .Some(raw) = state.lookup(key) else { return fallback.clone() }
+    std.json.decode<T>(raw) catch {
+        std.json.Bad { .. } => fail Error { message: "invalid saved Corsair $key" }
+    }
+}
+
+priv fn corsair_fans(state: Map<str, str>, count: u64, limit: u64, a: Action, verbose: bool)
+    -> Vec<CorsairFan> needs { Native } fails { Error } {
+    let fans = corsair_saved<Vec<CorsairFan>>(state, "fans", [])?
+    fans.truncate(count)
+    let missing = count - fans.len()
+    fans.reserve(missing)
+    while fans.len() < count { fans.push(CorsairFan {}) }
+    if a.kind == "fixed" || a.kind == "profile" {
+        let selected = corsair_channels(std.text.ascii_lower_str(a.channel), "fan", "fan", count)?
+        for i in selected {
+            if a.kind == "fixed" {
+                fans[i] = CorsairFan { duty: a.duty }
+            } else {
+                if a.points.is_empty() { fail Error { message: "empty Corsair fan curve" } }
+                fans[i] = CorsairFan { points: a.points.clone() }
+            }
+        }
+    }
+    for i in 0..count {
+        if fans[i].points.is_empty() {
+            let duty = std.num.min(fans[i].duty, 100)
+            fans[i].duty = duty
+            if verbose { warn("Fan ${i + 1} duty $duty%") }
+        } else {
+            let points = normalize(fans[i].points, 60)
+            if points.len() > limit {
+                fail Error { message: "too many profile points (maximum $limit, including the 60 °C failsafe)" }
+            }
+            let padding = limit - points.len()
+            points.reserve(padding)
+            while points.len() < limit { points.push(Point { temp: 60, duty: 100 }) }
+            if verbose { warn("Fan ${i + 1} curve (°C, %) ${std.json.encode(points)}") }
+            fans[i].points = move points
+        }
+    }
+    move fans
+}

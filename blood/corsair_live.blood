@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// Query a discovered Corsair controller without initialization. Use the
+/// same lock as normal commands, including while updating Hydro's sequence.
+pub fn Device.corsair_diagnose(d: Device, query: CorsairDiagnostic, o: Options)
+    -> Vec<Reading> needs { Native, std.sys.Fs, std.sys.Env } fails { Error } {
+    match d.driver {
+        "CommanderCore" => {
+            let state: Map<str, str> = Map.new()
+            corsair_query(d, query, o, mut state)?
+        }
+        "CommanderPro" | "Coolit" | "HydroPlatinum" => {
+            let store = device_store(d)?
+            store.transaction() { mut state => corsair_query(d, query, o, mut state)? }?
+        }
+        _ => fail Error { message: "Corsair diagnostic unsupported by ${d.driver}" }
+    }
+}
+
+priv fn corsair_query(d: Device, query: CorsairDiagnostic, o: Options, mut state: Map<str, str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    let h = connect(d)?
+    defer Native.close(h)
+    let io = Transport { handle: h }
+    corsair_diagnose_with(d, mut io, query, o, mut state)?
+}

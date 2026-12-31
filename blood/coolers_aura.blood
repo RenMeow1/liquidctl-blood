@@ -1,0 +1,121 @@
+// ASUS Aura LED controls derived from liquidctl.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn aura_configuration(mut io: Transport, debug: bool) -> Vec<Reading> needs { Native } fails { Error } {
+    let msg = asus_request(mut io, 0xb0, if debug { 64 } else { 8 })?
+    let status: Vec<Reading> = [
+        reading("ARGB channels: ${msg[6]}", "", ""),
+        reading(" RGB channels: ${msg[7]}", "", ""),
+    ]
+    if debug {
+        for i in 0..10u64 {
+            let record: Vec<str> = []
+            let start = 4 + 6 * i
+            for pos in start..start + 6 {
+                let hex = std.enc.hex_str([msg[pos]])
+                record.push("0x$hex")
+            }
+            status.push(reading("Device Config: ${i + 1}", std.text.join(record, ", "), ""))
+        }
+    }
+    move status
+}
+
+priv fn aura_mode(mode: str) -> u8 fails { Error } {
+    match mode {
+        "off" => 0
+        "static" => 1
+        "breathing" => 2
+        "flashing" => 3
+        "spectrum_cycle" => 4
+        "rainbow" => 5
+        "spectrum_cycle_breathing" => 6
+        "chase_fade" => 7
+        "spectrum_cycle_chase_fade" => 8
+        "chase" => 9
+        "spectrum_cycle_chase" => 10
+        "spectrum_cycle_wave" => 11
+        "chase_rainbow_pulse" => 12
+        "rainbow_flicker" => 13
+        "gentle_transition" => 16
+        "wave_propagation" => 17
+        "wave_propagation_pause" => 18
+        "red_pulse" => 19
+        _ => fail Error { message: "unknown Aura lighting mode $mode" }
+    }
+}
+
+/// Return the unpadded effect and RGB reports for a single Aura channel.
+pub fn aura_color_commands(channel: str, mode: str, color: Vec<u8>) -> Vec<Vec<u8>> fails { Error } {
+    let i: u64 = match channel {
+        "led1" => 0
+        "led2" => 1
+        "led3" => 2
+        "led4" => 3
+        _ => fail Error { message: "expected led1 to led4" }
+    }
+    if color.len() != 3 { fail Error { message: "expected an RGB color" } }
+    let argb: u8 = if i == 0 { 0 } else { 1 }
+    let effect: Vec<u8> = [0xec, 0x35, argb, 0, 0, aura_mode(mode)?]
+    let rgb: Vec<u8> = [0xec, 0x36, 0, 1 << i.to_u8(), 0]
+    for _ in 0..3 * i { rgb.push(0) }
+    rgb.append_copy(color)
+    [move effect, move rgb]
+}
+
+priv fn aura_color(d: Device, mut io: Transport, a: Action) needs { Native } fails { Error } {
+    let mode = aura_mode(a.mode)?
+    let color: Vec<u8> = if (mode >= 1 && mode <= 3) || mode == 7 || mode == 9 {
+        a.colors.get_cloned(0) ?? fail Error { message: "expected a color" }
+    } else {
+        [0, 0, 0]
+    }
+    let channels: Vec<str> = if a.channel == "sync" { ["led1", "led2", "led3", "led4"] } else { [a.channel.clone()] }
+    for channel in channels {
+        for packet in aura_color_commands(channel, a.mode, color)? { asus_send(mut io, packet)? }
+        asus_send(mut io, [0xec, 0x3f, 0x55])?
+    }
+    d.end_aura_color_sequence(mut io)?
+}
+
+/// Commit a manually prepared Aura sequence. Ordinary color actions call this automatically.
+pub fn Device.end_aura_color_sequence(d: Device, mut io: Transport) needs { Native } fails { Error } {
+    if d.driver != "AuraLed" { fail Error { message: "expected an ASUS Aura LED controller" } }
+    asus_send(mut io, [0xec, 0x35, 0, 0, 1, 5])?
+    asus_send(mut io, [0xec, 0x3f, 0x55])?
+}
+
+priv fn aura_reset(mut io: Transport, enabled: u8) needs { Native } fails { Error } {
+    for _ in 0..5u64 {
+        asus_send(mut io, [0xec, 0x38, 1, enabled])?
+        asus_send(mut io, [0xec, 0x38, 0, enabled])?
+    }
+}
+
+/// Reset both LED buses on an Aura controller.
+pub fn Device.reset_aura_channels(d: Device, mut io: Transport) needs { Native } fails { Error } {
+    if d.driver != "AuraLed" { fail Error { message: "expected an ASUS Aura LED controller" } }
+    aura_reset(mut io, 1)?
+}
+
+/// Clear one Aura channel in direct mode, numbered 1 through 4.
+pub fn Device.disable_aura_channel(d: Device, mut io: Transport, channel: u8) needs { Native } fails { Error } {
+    if d.driver != "AuraLed" { fail Error { message: "expected an ASUS Aura LED controller" } }
+    // RGB and the first ARGB channel share a direct mode ID.
+    let id: u8 = match channel {
+        1 | 2 => 0
+        3 => 1
+        4 => 2
+        _ => fail Error { message: "expected Aura channel 1 through 4" }
+    }
+    asus_send(mut io, [0xec, 0x35, 0, 0, 0, 0xff])?
+    aura_reset(mut io, 0)?
+    asus_send(mut io, [0xec, 0x35, 1, 0, 0, 0xff])?
+    for i in 0..6u64 {
+        let last: u8 = if i == 5 { 0x80 } else { 0 }
+        asus_send(mut io, [0xec, 0x40, id | last, i.to_u8() * 20, 20])?
+    }
+    d.end_aura_color_sequence(mut io)?
+    asus_send(mut io, [0xec, 0x35, 0, 0, 0, 0])?
+}

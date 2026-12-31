@@ -1,0 +1,235 @@
+// Aquacomputer report layouts and PWM from liquidctl by Aleksa Savic and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv const AQUA_D5: u16 = 0xf00e
+priv const AQUA_FARBWERK: u16 = 0xf00a
+priv const AQUA_FARBWERK_360: u16 = 0xf010
+priv const AQUA_OCTO: u16 = 0xf011
+priv const AQUA_QUADRO: u16 = 0xf00d
+
+priv struct AquaLayout {
+    id: u16
+    status_size: u64
+    temp: u64
+    virtual_temp: u64 = 0
+    fans: Vec<u64> = []
+    control_size: u64 = 0
+    controls: Vec<u64> = []
+}
+
+priv fn aqua_layout(id: u16) -> AquaLayout fails { Error } {
+    if id == AQUA_D5 {
+        return AquaLayout {
+            id, status_size: 0x9e, temp: 0x57, virtual_temp: 0x3f,
+            fans: [0x6c, 0x5f], control_size: 0x329, controls: [0x96, 0x41],
+        }
+    }
+    if id == AQUA_FARBWERK { return AquaLayout { id, status_size: 0xb6, temp: 0x2f } }
+    if id == AQUA_FARBWERK_360 {
+        return AquaLayout { id, status_size: 0xb6, temp: 0x32, virtual_temp: 0x3a }
+    }
+    if id == AQUA_OCTO {
+        return AquaLayout {
+            id, status_size: 0x147, temp: 0x3d, virtual_temp: 0x45,
+            fans: [0x7d, 0x8a, 0x97, 0xa4, 0xb1, 0xbe, 0xcb, 0xd8],
+            control_size: 0x65f, controls: [0x5a, 0xaf, 0x104, 0x159, 0x1ae, 0x203, 0x258, 0x2ad],
+        }
+    }
+    if id == AQUA_QUADRO {
+        return AquaLayout {
+            id, status_size: 0xdc, temp: 0x34, virtual_temp: 0x3c,
+            fans: [0x70, 0x7d, 0x8a, 0x97], control_size: 0x3c1, controls: [0x36, 0x8b, 0xe0, 0x135],
+        }
+    }
+    fail Error { message: "unknown Aquacomputer model $id" }
+}
+
+priv fn AquaLayout.channel(model: AquaLayout, name: str) -> u64 fails { Error } {
+    if model.id == AQUA_D5 {
+        if name == "pump" { return 0 }
+        if name == "fan" { return 1 }
+        fail Error { message: "expected pump or fan" }
+    }
+    if model.fans.is_empty() {
+        fail Error { message: "Farbwerk controllers do not support fan speed control" }
+    }
+    for i in 0..model.fans.len() {
+        if name == "fan${i + 1}" { return i }
+    }
+    fail Error { message: "invalid fan channel" }
+}
+
+priv fn AquaLayout.sensor_report(model: AquaLayout, mut io: Transport, minimum: u64)
+    -> Vec<u8> needs { Native } fails { Error } {
+    let data = io.read_min(model.status_size, minimum)?
+    if data[0] != 1 { fail Error { message: "expected Aquacomputer sensor report 0x01" } }
+    move data
+}
+
+/// Controller identity in periodic sensor reports can differ from the USB descriptor.
+@derive(Eq, Show)
+pub struct AquacomputerInfo {
+    pub firmware_version: u16
+    pub serial_number: str
+}
+
+pub fn AquacomputerInfo.read(d: Device, mut io: Transport)
+    -> AquacomputerInfo needs { Native } fails { Error } {
+    if d.driver != "Aquacomputer" { fail Error { message: "expected an Aquacomputer device" } }
+    aqua_layout(d.product_id)?.info(mut io)?
+}
+
+priv fn AquaLayout.info(model: AquaLayout, mut io: Transport)
+    -> AquacomputerInfo needs { Native } fails { Error } {
+    let data = model.sensor_report(mut io, 15)?
+    let serial = ""
+    std.text.push_u64_pad_start(mut serial, be(data, 3)?.to_u64(), 5, std.text.Char('0'))
+    serial.push("-")
+    std.text.push_u64_pad_start(mut serial, be(data, 5)?.to_u64(), 5, std.text.Char('0'))
+    AquacomputerInfo { firmware_version: be(data, 13)?, serial_number: move serial }
+}
+
+priv fn AquaLayout.status(model: AquaLayout, mut io: Transport, path: Option<str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    let data: Vec<u8> = if path.is_none() {
+        io.clear()?
+        model.sensor_report(mut io, model.status_size)?
+    } else { [] }
+    let rows: Vec<Reading> = []
+    let physical: u64 = if model.id == AQUA_D5 { 1 } else { 4 }
+    let virtual_count: u64 = if model.id == AQUA_D5 { 8 } else if model.id == AQUA_FARBWERK { 0 } else { 16 }
+    for i in 0..(physical + virtual_count) {
+        let label = if i >= physical { "Soft. Sensor ${i - physical + 1}" }
+            else if model.id == AQUA_D5 { "Liquid temperature" } else { "Sensor ${i + 1}" }
+        let temperature = if path is .Some(root) {
+            // Disconnected sensors return ENODATA. Older kernels omit virtual channels.
+            let key = std.path.join(root, "temp${i + 1}_input")
+            let raw = std.sys.Fs.read_text(key) ?? continue
+            let value = std.num.parse_i64(raw.trim()) ?? fail Error { message: "invalid reading in $key" }
+            value.to_f64() * 1e-3
+        } else {
+            let at = if i < physical { model.temp + i * 2 } else { model.virtual_temp + (i - physical) * 2 }
+            let raw = be(data, at)?
+            if raw == 0x7fff { continue }
+            raw.to_f64() * 1e-2
+        }
+        rows.push(reading(label, temperature, "°C"))
+    }
+    for i in 0..model.fans.len() {
+        let n = i + 1
+        let label = if model.id != AQUA_D5 { "Fan $n" } else if i == 0 { "Pump" } else { "Fan" }
+        let base = model.fans[i]
+        let (rpm, watts, volts, amps) = if path is .Some(root) {
+            (
+                hwmon(root, "fan${n}_input")?,
+                hwmon(root, "power${n}_input")?.to_f64() * 1e-6,
+                hwmon(root, "in${i}_input")?.to_f64() * 1e-3,
+                hwmon(root, "curr${n}_input")?.to_f64() * 1e-3,
+            )
+        } else {
+            (
+                be(data, base + 8)?.to_i64(),
+                be(data, base + 6)?.to_f64() * 1e-2,
+                be(data, base + 2)?.to_f64() * 1e-2,
+                be(data, base + 4)?.to_f64() * 1e-3,
+            )
+        }
+        rows.push(reading("$label speed", rpm, "rpm"))
+        rows.push(reading("$label power", watts, "W"))
+        rows.push(reading("$label voltage", volts, "V"))
+        rows.push(reading("$label current", amps, "A"))
+    }
+    if model.id == AQUA_D5 {
+        for i in 0..2u64 {
+            let voltage = if path is .Some(root) {
+                let key = "in${i + 2}_input"
+                if i == 1 && !(std.sys.Fs.exists(std.path.join(root, key)) ?? false) { continue }
+                hwmon(root, key)?.to_f64() * 1e-3
+            } else {
+                be(data, 0x39 - 2 * i)?.to_f64() * 1e-2
+            }
+            rows.push(reading(if i == 0 { "+5V voltage" } else { "+12V voltage" }, voltage, "V"))
+        }
+    } else if model.id == AQUA_QUADRO {
+        let flow = if path is .Some(root) { hwmon(root, "fan5_input")? } else { be(data, 0x6e)?.to_i64() }
+        rows.push(reading("Flow sensor", flow, "dL/h"))
+    }
+    move rows
+}
+
+priv fn aqua_crc16_usb(bytes: [u8]) -> u16 {
+    let crc: u16 = 0xffff
+    for b in bytes {
+        crc ^= b.to_u16()
+        for _ in 0..8 {
+            crc = if (crc & 1) == 1 { (crc >> 1) ^ 0xa001 } else { crc >> 1 }
+        }
+    }
+    crc ^ 0xffff
+}
+
+/// Read and check a complete D5 Next, Octo or Quadro settings report.
+pub fn aquacomputer_control_report(d: Device, mut io: Transport, o: Options)
+    -> Vec<u8> needs { Native } fails { Error } {
+    if d.driver != "Aquacomputer" { fail Error { message: "expected an Aquacomputer device" } }
+    power_check_direct(d, o)?
+    aqua_layout(d.product_id)?.settings(mut io)?
+}
+
+priv fn AquaLayout.settings(model: AquaLayout, mut io: Transport)
+    -> Vec<u8> needs { Native } fails { Error } {
+    if model.control_size == 0 { fail Error { message: "control report unavailable on this model" } }
+    let data = io.feature(3, model.control_size)?
+    if data.len() != model.control_size || data[0] != 3 {
+        fail Error { message: "invalid Aquacomputer control report" }
+    }
+    let end = model.control_size - 2
+    if aqua_crc16_usb(data.view_of()[1..end]) != be(data, end)? {
+        fail Error { message: "Aquacomputer control report checksum mismatch" }
+    }
+    move data
+}
+
+priv fn AquaLayout.set_fan(model: AquaLayout, mut io: Transport, path: Option<str>, a: Action)
+    needs { Native, std.sys.Fs } fails { Error } {
+    let i = model.channel(a.channel)?
+    let duty = std.num.min(a.duty, 100).to_u16()
+    if path is .Some(root) {
+        let pwm = std.path.join(root, "pwm${i + 1}")
+        let enable = "${pwm}_enable"
+        if (std.sys.Fs.exists(pwm) ?? false) && (std.sys.Fs.exists(enable) ?? false) {
+            std.sys.write_text(enable, "1") ?? fail Error { message: "writing $enable" }
+            sleep_ms(200)
+            std.sys.write_text(pwm, "${duty * 255 / 100}") ?? fail Error { message: "writing $pwm" }
+            return
+        }
+    }
+    // Firmware accepts a full configuration. Keep every unrelated byte intact.
+    let data = model.settings(mut io)?
+    let at = model.controls[i]
+    data[at] = 0
+    data.put_u16_be(at + 1, duty * 100)
+    let end = data.len() - 2
+    let checksum = aqua_crc16_usb(data.view_of()[1..end])
+    data.put_u16_be(end, checksum)
+    sleep_ms(200)
+    io.send_feature(data)?
+}
+
+priv fn aqua_run(id: u16, mut io: Transport, a: Action, path: Option<str>)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    let model = aqua_layout(id)?
+    match a.kind {
+        "initialize" => {
+            let info = model.info(mut io)?
+            [reading("Firmware version", info.firmware_version, ""), reading("Serial number", info.serial_number, "")]
+        }
+        "status" => model.status(mut io, path)?
+        "fixed" => {
+            model.set_fan(mut io, path, a)?
+            []
+        }
+        _ => fail Error { message: "unsupported Aquacomputer operation" }
+    }
+}

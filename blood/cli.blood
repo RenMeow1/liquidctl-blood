@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub struct Cli {
+    pub filter: Filter = Filter {}
+    pub options: Options = Options {}
+    pub action: Action = Action {}
+    pub all: bool = false
+    pub json: bool = false
+}
+
+pub fn fan_mode_parser(text: str, max_fans: Option<u8>) -> Map<u8,str> fails { Error } {
+    let modes: Map<u8,str> = Map.new()
+    if text.is_empty() { return move modes }
+    for item in text.split(",") {
+        let pair = std.text.split_once(item, ":") ?? fail Error { message: "expected --fan-mode 1:pwm,2:dc" }
+        let fan = std.num.parse_u8(pair.before.trim()) ?? 0
+        let mode = std.text.ascii_lower_str(pair.after.trim())
+        if fan == 0 || fan > (max_fans ?? 255) || !(mode == "auto" || mode == "dc" || mode == "pwm" || mode == "off") {
+            fail Error { message: "invalid fan assignment $item" }
+        }
+        modes.insert(fan, move mode)
+    }
+    move modes
+}
+
+priv fn direction(mut o: Options, s: str) fails { Error } {
+    match std.text.ascii_lower_str(s) {
+        "top" | "default" | "0" => o.orientation = .Some(0)
+        "left" | "1" => o.orientation = .Some(1)
+        "bottom" | "2" => o.orientation = .Some(2)
+        "right" | "3" => o.orientation = .Some(3)
+        v if !v.is_empty() && "backwards".starts_with(v) => o.backward = true
+        v if !v.is_empty() && "forwards".starts_with(v) => ()
+        _ => fail Error { message: "invalid direction $s" }
+    }
+}
+
+priv fn number(s: str) -> u16 fails { Error } {
+    std.num.parse_u16(s) ?? fail Error { message: "expected an integer in 0..65535, got $s" }
+}
+
+priv fn small_number(s: str) -> u8 fails { Error } {
+    std.num.parse_u8(s) ?? fail Error { message: "expected an integer in 0..255, got $s" }
+}
+
+priv fn value_option(mut f: Filter, mut o: Options, name: str, v: str) fails { Error } {
+    match name {
+        "--match" => f.description = .Some(v.clone())
+        "--device" => f.device = .Some(std.num.parse_u64(v) ?? fail Error { message: "invalid device index" })
+        "--pick" => f.pick = .Some(std.num.parse_u64(v) ?? fail Error { message: "invalid pick index" })
+        "--vendor" => f.vendor = .Some(hex(v)?)
+        "--product" => f.product = .Some(hex(v)?)
+        "--release" => f.release = .Some(hex(v)?)
+        "--serial" => f.serial = .Some(v.clone())
+        "--bus" => f.bus = .Some(v.clone())
+        "--address" => f.address = .Some(v.clone())
+        "--usb-port" => {
+            let ports: Vec<u8> = []
+            for part in v.split(".") { ports.push(small_number(part)?) }
+            f.usb_port = .Some(move ports)
+        }
+        "--speed" => o.speed = .Some(std.text.ascii_lower_str(v))
+        "--direction" => direction(mut o, v)?
+        "--time-per-color" => o.time_per_color = .Some(number(v)?)
+        "--time-off" => o.time_off = .Some(number(v)?)
+        "--start-led" => o.start_led = .Some(number(v)?)
+        "--maximum-leds" => o.maximum_leds = .Some(number(v)?)
+        "--alert-threshold" => o.alert_threshold = .Some(small_number(v)?)
+        "--alert-color" => o.alert_color = .Some(color(v)?)
+        "--pump-mode" => o.pump_mode = .Some(std.text.ascii_lower_str(v))
+        "--fan-mode" => o.fan_mode = fan_mode_parser(v, .None)?
+        "--temperature-sensor" => o.temperature_sensor = .Some(small_number(v)?)
+        "--unsafe" => {
+            for feature in v.split(",") {
+                o.unsafe_features.push(std.text.ascii_lower_str(feature.trim()))
+            }
+        }
+        _ => fail Error { message: "unknown option $name" }
+    }
+}
+
+priv fn setting(args: Vec<str>) -> Action fails { Error } {
+    if args.len() < 4 { fail Error { message: "expected set CHANNEL speed|color|screen VALUE ..." } }
+    let a = Action { channel: std.text.ascii_lower_str(args[1]) }
+    match args[2] {
+        "speed" if args.len() == 4 => {
+            a.kind = "fixed"
+            a.duty = small_number(args[3])?
+            if a.duty > 100 { fail Error { message: "expected a duty from 0 to 100%" } }
+        }
+        "speed" => {
+            if args.len() % 2 == 0 { fail Error { message: "expected temperature and speed pairs" } }
+            a.kind = "profile"
+            let i: u64 = 3
+            while i < args.len() {
+                a.points.push(Point { temp: small_number(args[i])?, duty: number(args[i+1])? })
+                i += 2
+            }
+        }
+        "color" => {
+            a.kind = "color"
+            a.mode = std.text.ascii_lower_str(args[3])
+            for i in 4..args.len() { a.colors.push(color(args[i])?) }
+        }
+        "screen" if args.len() <= 5 => {
+            a.kind = "screen"
+            a.mode = std.text.ascii_lower_str(args[3])
+            a.value = args.get_cloned(4)
+        }
+        _ => fail Error { message: "expected speed, color or screen with valid arguments" }
+    }
+    move a
+}
+
+priv fn expand_short(args: Vec<str>) -> Vec<str> fails { Error } {
+    let out: Vec<str> = []
+    let literal = false
+    for arg in args {
+        if arg == "--" { literal = true }
+        if literal || !arg.starts_with("-") || arg.starts_with("--") || arg.len() <= 1 {
+            out.push(arg.clone())
+            continue
+        }
+        for i in 1..arg.len() {
+            let name = match arg.byte(i) {
+                'm' => "--match", 'n' => "--pick", 'd' => "--device",
+                'v' => "--verbose", 'g' => "--debug", 'h' => "--help", 'V' => "--version",
+                _ => fail Error { message: "unknown option $arg" }
+            }
+            out.push(name.clone())
+            if name == "--match" || name == "--pick" || name == "--device" {
+                if i + 1 < arg.len() {
+                    let start = if arg.byte(i + 1) == '=' { i + 2 } else { i + 1 }
+                    out.push(arg[start..arg.len()].clone())
+                }
+                break
+            }
+        }
+    }
+    move out
+}
+
+pub fn parse(args: Vec<str>) -> Cli fails { Error } {
+    let tokens = expand_short(args)?
+    let f = Filter {}
+    let o = Options {}
+    let json = false
+    let words: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let literal = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let arg = tokens[i]
+        i += 1
+        if literal || !arg.starts_with("--") { words.push(arg.clone()); continue }
+        if arg == "--" { literal = true; continue }
+        let pair = std.text.split_once(arg, "=") ?? std.text.Pair { before: arg.clone(), after: "" }
+        let name = pair.before
+        if !seen.insert(name.clone()) && name != "--unsafe" { fail Error { message: "duplicate option $name" } }
+        match name {
+            "--help" => return Cli { action: Action { kind: "help" } }
+            "--version" => return Cli { action: Action { kind: "version" } }
+            "--json" => json = true
+            "--debug" => o.debug = true
+            "--verbose" => o.verbose = true
+            "--legacy-690lc" => o.legacy_690lc = true
+            "--single-12v-ocp" => o.single_12v_ocp = true
+            "--non-volatile" => o.non_volatile = true
+            "--direct-access" => o.direct_access = true
+            _ => {
+                if arg == name {
+                    if i >= tokens.len() || tokens[i].starts_with("--") { fail Error { message: "expected a value for $name" } }
+                    value_option(mut f, mut o, name, tokens[i])?
+                    i += 1
+                } else { value_option(mut f, mut o, name, pair.after)? }
+                continue
+            }
+        }
+        if arg != name { fail Error { message: "$name takes no value" } }
+    }
+    let cmd = words.get_cloned(0) ?? fail Error { message: "missing command, see --help" }
+    let all = words.len() == 2 && words[1] == "all"
+    let action = match cmd {
+        "help" => Action { kind: "help" }
+        "list" | "status" if words.len() == 1 => Action { kind: cmd.clone() }
+        "initialize" if words.len() == 1 || all => Action { kind: "initialize" }
+        "set" => setting(words)?
+        _ => fail Error { message: "invalid command or arguments for $cmd, see --help" }
+    }
+    Cli { filter: move f, options: move o, action: move action, all, json }
+}

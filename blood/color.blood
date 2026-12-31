@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+pub fn fraction_of_byte(v: f64) -> u8 fails { Error } {
+    if !(v >= 0.0 && v <= 1.0) { fail Error { message: "expected a ratio in 0..1" } }
+    std.f64.round_ties_even(v * 255.0).to_u8()
+}
+
+priv fn hsl_component(low: f64, high: f64, hue: f64) -> f64 {
+    let h = hue - std.f64.floor(hue)
+    if h < 1.0 / 6.0 { return low + (high - low) * h * 6.0 }
+    if h < 0.5 { return high }
+    if h < 2.0 / 3.0 { return low + (high - low) * (2.0 / 3.0 - h) * 6.0 }
+    low
+}
+
+// Preserve colorsys operation order at half-byte boundaries.
+priv fn components(space: str, h: f64, s: f64, v: f64) -> Vec<f64> {
+    if space == "hsl" {
+        let high = if v <= 0.5 { v * (1.0 + s) } else { v + s - v * s }
+        let low = 2.0 * v - high
+        return [hsl_component(low, high, h + 1.0 / 3.0), hsl_component(low, high, h), hsl_component(low, high, h - 1.0 / 3.0)]
+    }
+    let sector = h * 6.0
+    let f = sector - std.f64.floor(sector)
+    let p = v * (1.0 - s)
+    let q = v * (1.0 - s * f)
+    let t = v * (1.0 - s * (1.0 - f))
+    match sector.to_u8() % 6 {
+        1 => [q, v, p]
+        2 => [p, v, t]
+        3 => [p, q, v]
+        4 => [t, p, v]
+        5 => [v, p, q]
+        _ => [v, t, p]
+    }
+}
+
+pub fn color(input: str) -> Vec<u8> fails { Error } {
+    let s = std.text.ascii_lower_str(input.trim())
+    if (try s.find("(")) is .Ok(at) {
+        if !s.ends_with(")") { fail Error { message: "missing ')'" } }
+        let space = s[0..at].clone()
+        let parts = s[at + 1..s.len() - 1].clone().split(",")
+        if parts.len() != 3 { fail Error { message: "expected three color components" } }
+        let values: Vec<f64> = []
+        let out: Vec<u8> = []
+        for i in 0..3u64 {
+            let v = std.num.parse_f64(parts[i].trim()) ?? fail Error { message: "invalid color component" }
+            let max = if space == "rgb" { 255.0 } else if i == 0 { 360.0 } else { 100.0 }
+            if !(v >= 0.0 && v <= max) { fail Error { message: "color component out of range" } }
+            if space == "rgb" { out.push(std.f64.round_ties_even(v).to_u8()) }
+            else { values.push(v / max) }
+        }
+        if space == "rgb" { return move out }
+        if space != "hsl" && space != "hsv" { fail Error { message: "unknown color model: $space" } }
+        for v in components(space, values[0], values[1], values[2]) {
+            out.push(std.f64.round_ties_even(v * 255.0).to_u8())
+        }
+        return move out
+    }
+    let skip: u64 = if s.starts_with("#") { 1 } else if s.starts_with("0x") { 2 } else { 0 }
+    if s.len() != skip + 6 { fail Error { message: "expected a six-digit RGB color, received $input" } }
+    std.enc.hex_decode_vec(s[skip..s.len()]) ?? fail Error { message: "invalid RGB color: $input" }
+}

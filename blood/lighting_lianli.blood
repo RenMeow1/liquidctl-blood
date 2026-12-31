@@ -1,0 +1,153 @@
+// Copyright BlafKing, Tom Frey, Jonas Malaco, Shady Nawara, Ilia Khubuluri and contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn uni_channel(pid: u16, n: u8) fails { Error } {
+    if n < 1 || n > 4 { fail Error { message: "expected UNI fan number 1 through 4" } }
+    if pid != 0x7750 && (pid < 0xa100 || pid > 0xa105) { fail Error { message: "unrecognized UNI hub" } }
+}
+
+pub fn uni_fan_rpm(pid: u16, mut io: Transport, n: u8) -> u16 needs { Native } fails { Error } {
+    uni_channel(pid, n)?
+    let offset: u64 = if pid >= 0xa103 { 2 } else { 1 }
+    be(io.input(224, 65)?, offset + 2 * (n.to_u64() - 1))?
+}
+
+priv fn uni_speed_byte(pid: u16, duty: u8) -> u8 {
+    let p = std.num.min(duty, 100).to_u16()
+    if pid == 0x7750 || pid == 0xa100 || pid == 0xa101 {
+        return if p == 0 { 40 } else { ((800 + 11 * p) / 19).to_u8() }
+    }
+    if pid == 0xa102 { return if p == 0 { 10 } else { ((500 + 35 * p) / 40).to_u8() } }
+    if p == 0 { 7 } else { ((200 + 19 * p) / 21).to_u8() }
+}
+
+@derive(Copy, Eq)
+pub enum UniMode { Auto, Fixed }
+
+pub fn set_uni_mode(pid: u16, mut io: Transport, n: u8, mode: UniMode) needs { Native } fails { Error } {
+    uni_channel(pid, n)?
+    let command: u8 = match pid { 0x7750 | 0xa100 => 49, 0xa101 => 66, _ => 98 }
+    let mask: u64 = if mode == .Auto { 0x11 } else { 0x10 }
+    io.write([224, 16, command, (mask << (n.to_u64() - 1)).to_u8()])?
+}
+
+priv fn uni_run(pid: u16, mut io: Transport, a: Action) -> Vec<Reading> needs { Native } fails { Error } {
+    let rows: Vec<Reading> = []
+    match a.kind {
+        "initialize" => {
+            for i in 1..=4u64 {
+                set_uni_mode(pid, mut io, i.to_u8(), .Auto)?
+                // The controller can drop closely spaced writes.
+                sleep_ms(200)
+            }
+        },
+        "status" => {
+            for i in 1..=4u64 {
+                rows.push(reading("Fan $i speed", uni_fan_rpm(pid, mut io, i.to_u8())?, "rpm"))
+            }
+        },
+        "fixed" => {
+            let n = lighting_channel(a.channel, "fan", 4)?
+            set_uni_mode(pid, mut io, n, .Fixed)?
+            io.write([224, n + 31, 0, uni_speed_byte(pid, a.duty)])?
+            sleep_ms(100)
+        },
+        _ => fail Error { message: "UNI hubs only support fixed fan speeds and PWM sync" }
+    }
+    move rows
+}
+
+priv fn ga2_query(mut io: Transport, cmd: u8) needs { Native } fails { Error } {
+    io.clear()?
+    io.write([1, cmd, 0, 0, 0, 0])?
+}
+
+priv fn ga2_response(mut io: Transport, cmd: u8, index: u16) -> Vec<u8> needs { Native } fails { Error } {
+    let data: Vec<u8> = []
+    let remaining: u64 = 0
+    let part = index
+    loop {
+        let r = io.read_min(64, 6)?
+        if r[0] != 1 || r[1] != cmd || be(r, 3)? != part { fail Error { message: "unexpected GA II LCD reply" } }
+        if part == index { remaining = r[5].to_u64() }
+        let n = std.num.min(remaining, 58)
+        if r.len() < 6 + n { fail Error { message: "truncated GA II LCD response" } }
+        data.append_copy(r.slice(6, 6 + n))
+        remaining -= n
+        if remaining == 0 { break }
+        part += 1
+    }
+    move data
+}
+
+priv fn ga2_lighting(a: Action, o: Options) -> Vec<u8> fails { Error } {
+    let p = padded([1], 64)?
+    let start: u64 = match a.channel {
+        "pump" => {
+            p[1] = 0x83
+            p[5] = 19
+            // Firmware numbering skips 0 and 12.
+            let names: Vec<str> = ["rainbow", "rainbow-morph", "static", "breathing", "runway", "meteor", "ticker-tape", "fluctuation", "transmit", "colorful-starry-night", "static-starry-night", "big-bang", "burst", "color-morph", "bounce"]
+            let i = lighting_index(names, a.mode)?.to_u8()
+            p[7] = if i < 11 { i + 1 } else { i + 2 }
+            7
+        },
+        "fan" => {
+            p[1] = 0x85
+            p[5] = 20
+            p[25] = 24
+            p[6] = lighting_index(["meteor", "runway", "breathing", "static", "rainbow-morph", "rainbow"], a.mode)?.to_u8()
+            6
+        },
+        _ => fail Error { message: "expected fan or pump" }
+    }
+    p[start + 1] = 4
+    p[start + 2] = lighting_speed(o.effect_speed(), false)?.to_u8()
+    for j in 0..std.num.min(a.colors.len(), 4) {
+        if a.colors[j].len() != 3 { fail Error { message: "expected RGB triples" } }
+        p.copy_from_slice(start + 3 + j * 3, a.colors[j], 0, 3)
+    }
+    if o.backward { p[start + 15] = 1 }
+    move p
+}
+
+priv fn ga2_run(mut io: Transport, a: Action, o: Options) -> Vec<Reading> needs { Native } fails { Error } {
+    match a.kind {
+        "initialize" => {
+            ga2_query(mut io, 0x86)?
+            let parts: Vec<str> = []
+            for i in 0..2u64 {
+                let text = lighting_ascii(ga2_response(mut io, 0x86, i.to_u16())?, false)?
+                parts.push(text.trim())
+            }
+            let firmware = std.text.join(parts, " ")
+            if !firmware.contains("CA_II-Vision") { fail Error { message: "unrecognized GA II LCD firmware $firmware" } }
+            return [reading("Firmware version", firmware, "")]
+        },
+        "status" => {
+            ga2_query(mut io, 0x81)?
+            let data = ga2_response(mut io, 0x81, 0)?
+            if data.len() != 7 { fail Error { message: "invalid GA II LCD handshake length" } }
+            let fan = be(data, 0)?
+            let pump = be(data, 2)?
+            let temp = data[5].to_f64() + data[6].to_f64() / 10.0
+            let duty = fan.to_f64() / 2520.0 * 100.0
+            return [
+                reading("Liquid temperature", temp, "°C"),
+                reading("Fan speed", fan, "rpm"),
+                reading("Fan duty", if duty > 100.0 { 100.0 } else { duty }, "%"),
+                reading("Pump speed", pump, "rpm"),
+                reading("Pump duty", pump.to_f64() / 3600.0 * 100.0, "%")
+            ]
+        },
+        "fixed" => {
+            let cmd: u8 = match a.channel { "fan" => 0x8b, "pump" => 0x8a, _ => fail Error { message: "expected fan or pump" } }
+            io.write(padded([1, cmd, 0, 0, 0, 2, 0, std.num.min(a.duty, 100)], 64)?)?
+        },
+        "color" => io.write(ga2_lighting(a, o)?)?,
+        "screen" => fail Error { message: "GA II LCD video streaming is unsupported" },
+        _ => fail Error { message: "GA II LCD does not support speed profiles" }
+    }
+    []
+}

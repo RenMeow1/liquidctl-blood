@@ -1,0 +1,160 @@
+// Hydro Platinum, Pro XT and Elite RGB controllers.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn platinum_crc(data: [u8]) -> u8 {
+    let crc: u8 = 0
+    for value in data {
+        crc = crc ^ value
+        for i in 0..8u64 {
+            let polynomial: u8 = if (crc & 0x80) != 0 { 7 } else { 0 }
+            crc = (crc << 1) ^ polynomial
+        }
+    }
+    crc
+}
+
+priv fn platinum_send(mut io: Transport, mut state: Map<str, str>, feature: u8, command: Option<u8>, data: Vec<u8>)
+    -> Vec<u8> needs { Native } fails { Error } {
+    let seq = (load(state, "sequence", 0u64) % 31 + 1).to_u8()
+    let packet: Vec<u8> = [0, 0x3f, (seq << 3) | feature]
+    if command is .Some(cmd) { packet.push(cmd) }
+    packet.append_copy(data)
+    if packet.len() > 64 { fail Error { message: "oversized Hydro Platinum packet" } }
+    packet.resize_u8(64, 0)
+    let crc = platinum_crc(packet.view_range(2, 64))
+    packet.push(crc)
+    io.clear()?
+    io.write(packet)?
+    let reply = io.read_min(64, 64)?
+    if platinum_crc(reply.view_range(1, 64)) != 0 {
+        fail Error { message: "Hydro Platinum response checksum mismatch" }
+    }
+    save(mut state, "sequence", seq)
+    move reply
+}
+
+priv fn platinum_status(b: Vec<u8>, count: u64) -> Vec<Reading> fails { Error } {
+    let out: Vec<Reading> = [reading("Liquid temperature", b[8].to_f64() + b[7].to_f64() / 255.0, "°C")]
+    let offsets: Vec<u64> = [14, 21, 42, 28]
+    for i in 0..4u64 {
+        if i == 2 && count == 2 { continue }
+        let name = if i == 3 { "Pump" } else { "Fan ${i + 1}" }
+        let k = offsets[i]
+        out.push(reading("$name speed", le(b, k + 1)?, "rpm"))
+        let duty = std.f64.round_ties_even(b[k].to_f64() / 255.0 * 100.0).to_u8()
+        out.push(reading("$name duty", duty, "%"))
+    }
+    move out
+}
+
+// The first frame needs one setup report and two 40-entry maps.
+priv fn platinum_enable(mut io: Transport, mut state: Map<str, str>) needs { Native } fails { Error } {
+    let setup: Vec<u8> = Vec.filled(61, 255)
+    setup[0] = 1
+    setup[1] = 1
+    for i in 15..19u64 { setup[i] = 0x7f }
+    for i in 4..10u64 { setup[i * 5] = 0 }
+    let _ = platinum_send(mut io, mut state, 1, .None, setup)?
+    for i in 0..2u64 {
+        let slots: Vec<u8> = Vec.filled(61, 255)
+        for j in 0..40u64 { slots[j] = (i * 40 + j).to_u8() }
+        let _ = platinum_send(mut io, mut state, 2 + i.to_u8(), .None, slots)?
+    }
+    save(mut state, "leds_enabled", true)
+}
+
+priv fn platinum_lighting(mut io: Transport, mut state: Map<str, str>, leds: u64, a: Action)
+    needs { Native } fails { Error } {
+    if a.channel != "led" { fail Error { message: "use the led channel for Hydro Platinum" } }
+    let bgr = Vec.zeroed_u8(leds * 3)
+    match a.mode {
+        "off" => {}
+        "fixed" | "super-fixed" => {
+            if a.colors.is_empty() { fail Error { message: "${a.mode} requires a color" } }
+            for i in 0..leds {
+                let k: u64 = if a.mode == "fixed" { 0 } else { i }
+                if k >= a.colors.len() { break }
+                if a.colors[k].len() != 3 { fail Error { message: "expected an RGB triple" } }
+                for j in 0..3u64 { bgr[i * 3 + j] = a.colors[k][2 - j] }
+            }
+        }
+        _ => fail Error { message: "unsupported lighting mode ${a.mode}" }
+    }
+    if !load(state, "leds_enabled", false) { platinum_enable(mut io, mut state)? }
+    for i in 0..((leds + 19) / 20) {
+        let chunk = bgr.slice(i * 60, std.num.min(bgr.len(), (i + 1) * 60))
+        let _ = platinum_send(mut io, mut state, 4 + i.to_u8(), .None, chunk)?
+    }
+}
+
+// Each report carries two channels. A third fan uses feature 3.
+priv fn platinum_cooling(fans: Vec<CorsairFan>, pump: u8) -> Vec<u8> {
+    let data: Vec<u8> = [0, 255, 5, 255, 255, 255, 255, 255]
+    data.resize_u8(60, 0)
+    data[20] = pump
+    data[26] = 7
+    for i in 0..fans.len() {
+        if fans[i].points.is_empty() {
+            data[8 + i * 6] = 2
+            data[13 + i * 6] = percent_byte(fans[i].duty)
+        } else {
+            for j in 0..fans[i].points.len() {
+                let k = 27 + i * 14 + j * 2
+                let p = fans[i].points[j]
+                data[k] = p.temp
+                data[k + 1] = percent_byte(p.duty.to_u8())
+            }
+        }
+    }
+    move data
+}
+
+priv fn platinum_run(d: Device, mut io: Transport, a: Action, o: Options, mut state: Map<str, str>)
+    -> Vec<Reading> needs { Native } fails { Error } {
+    let count: u64 = match d.product_id {
+        0x0c22 | 0x0c37 | 0x0c41 => 3
+        _ => 2
+    }
+    match a.kind {
+        "status" => platinum_status(platinum_send(mut io, mut state, 0, .Some(255), [])?, count)?
+        "initialize" | "fixed" | "profile" => {
+            let pump = load(state, "pump_mode", 1u8)
+            if pump > 2 { pump = 1 }
+            if a.kind == "initialize" {
+                let mode = std.text.ascii_lower_str(o.pump_mode ?? "balanced")
+                pump = match mode {
+                    "quiet" => 0
+                    "balanced" => 1
+                    "extreme" => 2
+                    _ => fail Error { message: "unsupported Hydro pump mode $mode" }
+                }
+            }
+            let fans = corsair_fans(state, count, 7, a, o.verbose)?
+            if count == 3 {
+                let extra = platinum_cooling(fans.slice(2, 3), 255)
+                let _ = platinum_send(mut io, mut state, 3, .Some(0x14), extra)?
+            }
+            let primary = platinum_cooling(fans.slice(0, 2), pump)
+            let b = platinum_send(mut io, mut state, 0, .Some(0x14), primary)?
+            save(mut state, "fans", fans)
+            if a.kind == "initialize" {
+                if b[2] < 0x11 { warn("Hydro Platinum firmware before 1.1.0 may leave fan 2 disabled.") }
+                save(mut state, "pump_mode", pump)
+                let _ = state.remove("leds_enabled")
+                return [corsair_firmware(b[2], b[3])]
+            }
+            []
+        }
+        "color" => {
+            let leds: u64 = match d.product_id {
+                0x0c17 | 0x0c18 => 24
+                0x0c19 => 48
+                _ => 16
+            }
+            platinum_lighting(mut io, mut state, leds, a)?
+            []
+        }
+        _ => fail Error { message: "operation unsupported by Hydro Platinum" }
+    }
+}

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+test "Hydro Platinum captured H115i report and corrupted reply" {
+    provide { Native } {
+        let report: Vec<u8> = [
+            255, 8, 0x11, 15, 0, 1, 0, 44, 30, 0, 0, 0xae, 0xe8, 3, 0xae, 0xd1, 7, 0,
+            0xae, 0xe8, 3, 0xae, 0xce, 7, 1, 0xaa, 0, 0, 0xaa, 0x9c, 9,
+        ]
+        report.resize_u8(64, 0)
+        report[63] = 0x10
+        let io = Transport { replies: [report.clone()] }
+        report[17] = 1
+        io.replies.push(move report)
+        let state: Map<str, str> = Map.new()
+        let d = Device { product_id: 0xc17 }
+        let a = Action { kind: "status" }
+        let out = platinum_run(d, mut io, a, Options {}, mut state)?
+        assert out.len() == 7
+        assert out[0] == reading("Liquid temperature", 30.0f64 + 44.0 / 255.0, "°C")
+        assert out[1] == reading("Fan 1 speed", 2001u16, "rpm")
+        assert out[2] == reading("Fan 1 duty", 68u8, "%")
+        assert out[3] == reading("Fan 2 speed", 1998u16, "rpm")
+        assert out[5] == reading("Pump speed", 2460u16, "rpm")
+        assert (try platinum_run(d, mut io, a, Options {}, mut state)).is_err()
+        assert io.writes[0].slice(0, 4) == [0, 0x3f, 8, 255]
+        assert load(state, "sequence", 0u8) == 1
+    }
+}
+
+test "Hydro Platinum diagnostic uses status without resetting lighting" {
+    provide { Native, std.sys.Host } {
+        let b: Vec<u8> = [
+            255, 0x40, 0x11, 15, 0, 0x9e, 20, 1, 27, 1, 2, 255, 232, 3, 126, 106, 5, 2,
+            255, 232, 3, 126, 109, 5, 1, 170, 0, 0, 170, 53, 9, 1,
+        ]
+        b.resize_u8(64, 0)
+        b[63] = 0x98
+        let io = Transport { replies: [move b] }
+        let state: Map<str, str> = Map.new()
+        save(mut state, "sequence", 7u8)
+        save(mut state, "leds_enabled", true)
+        let d = Device { driver: "HydroPlatinum", product_id: 0xc17 }
+        let out = corsair_diagnose_with(d, mut io, .Firmware, Options {}, mut state)?
+        assert out[0] == reading("Firmware version", "1.1.15", "")
+        assert io.writes.len() == 1
+        assert io.writes[0].slice(0, 4) == [0, 63, 64, 255]
+        assert load(state, "sequence", 0u8) == 8
+        assert load(state, "leds_enabled", false)
+    }
+}
+
+test "Hydro Platinum third fan and pump survive profile changes and sequence wrap" {
+    provide { Native } {
+        let io = Transport { replies: Vec.filled(6, Vec.zeroed_u8(64)) }
+        let state: Map<str, str> = Map.new()
+        save(mut state, "sequence", 30u8)
+        let d = Device { product_id: 0xc22 }
+        let o = Options { pump_mode: .Some("Extreme") }
+        let _ = platinum_run(d, mut io, Action { kind: "initialize" }, o, mut state)?
+        let _ = platinum_run(d, mut io, Action { kind: "fixed", channel: "fan", duty: 42 }, o, mut state)?
+        let a = Action { kind: "profile", channel: "fan1", points: [Point { temp: 30, duty: 20 }, Point { temp: 50, duty: 80 }] }
+        let _ = platinum_run(d, mut io, a, o, mut state)?
+        assert io.writes[0][2] == 251
+        assert io.writes[1][2] == 8
+        assert io.writes[4][24] == 255
+        assert io.writes[4][17] == 107
+        assert io.writes[5].slice(3, 12) == [20, 0, 255, 5, 255, 255, 255, 255, 255]
+        assert io.writes[5][24] == 2
+        assert io.writes[5][18] == 2
+        assert io.writes[5][23] == 107
+        assert io.writes[5].slice(30, 45) == [7, 30, 51, 50, 204, 60, 255, 60, 255, 60, 255, 60, 255, 60, 255]
+        for packet in io.writes { assert platinum_crc(packet.view_range(2, 65)) == 0 }
+    }
+}
+
+test "Hydro Platinum fixed lighting uses model-specific LED counts" {
+    provide { Native } {
+        let devices: Vec<Device> = []
+        for d in models() {
+            if d.driver == "HydroPlatinum" { devices.push(d.clone()) }
+        }
+        assert devices.len() == 12
+        let filter = Filter { description: .Some("corsair h100i") }
+        assert filter.select(devices)?.len() == 3
+        for d in devices {
+            let count: u64 = match d.product_id {
+                0xc17 | 0xc18 => 24
+                0xc19 => 48
+                _ => 16
+            }
+            let io = Transport { replies: Vec.filled(6, Vec.zeroed_u8(64)) }
+            let state: Map<str, str> = Map.new()
+            let a = Action { kind: "color", channel: "led", mode: "fixed", colors: [[1, 2, 3]] }
+            let _ = platinum_run(d, mut io, a, Options {}, mut state)?
+            let chunks = (count + 19) / 20
+            assert io.writes.len() == 3 + chunks
+            for pixel in 0..(20 * chunks) {
+                let start = 3 + (pixel % 20) * 3
+                let color = io.writes[3 + pixel / 20].slice(start, start + 3)
+                if pixel < count { assert color == [3, 2, 1] } else { assert color == [0, 0, 0] }
+            }
+        }
+    }
+}
+
+test "Hydro Platinum SE BGR frames enable lighting just once" {
+    provide { Native } {
+        let io = Transport { replies: Vec.filled(9, Vec.zeroed_u8(64)) }
+        let state: Map<str, str> = Map.new()
+        let d = Device { product_id: 0xc19 }
+        let a = Action { kind: "color", channel: "led", mode: "super-fixed" }
+        for n in 0..48u8 { a.colors.push([3 * n + 3, 3 * n + 2, 3 * n + 1]) }
+        let _ = platinum_run(d, mut io, a, Options {}, mut state)?
+        a.mode = "off"
+        a.colors.clear()
+        let _ = platinum_run(d, mut io, a, Options {}, mut state)?
+        assert io.writes.len() == 9
+        for i in 0..6u64 { assert (io.writes[i][2] & 7) == i.to_u8() + 1 }
+        for i in 0..144u64 { assert io.writes[3 + i / 60][3 + i % 60] == i.to_u8() + 1 }
+        for i in 6..9u64 { assert io.writes[i].slice(3, 64) == Vec.zeroed_u8(61) }
+    }
+}

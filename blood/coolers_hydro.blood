@@ -1,0 +1,149 @@
+// Copyright Andrew Robertson, Jonas Malaco and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn hydro_pro_post(
+    mut io: Transport, data: [u8], maximum: u64, minimum: u64,
+) -> Vec<u8> needs { Native } fails { Error } {
+    io.write(data)?
+    io.read_min(maximum, minimum)?
+}
+
+priv fn hydro_pro_fans(d: Device) -> u64 {
+    if d.product_id == 0x0c12 { 3 } else { 2 }
+}
+
+priv fn hydro_pro_diagnose(
+    d: Device, mut io: Transport, query: CoolerDiagnostic,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    let rows: Vec<Reading> = []
+    match query {
+        .Firmware => {
+            let msg = hydro_pro_post(mut io, [0xaa], 7, 7)?
+            rows.push(asetek_firmware(msg, 3)?)
+        }
+        .LiquidTemperature => {
+            let msg = hydro_pro_post(mut io, [0xa9], 6, 5)?
+            rows.push(reading("Liquid temperature", msg[3].to_f64() + msg[4].to_f64() / 10.0, "°C"))
+        }
+        .FanSpeeds => {
+            for i in 0..hydro_pro_fans(d) {
+                let msg = hydro_pro_post(mut io, [0x41, i.to_u8()], 6, 6)?
+                if msg[0] == 0x41 && msg[3] == i.to_u8() {
+                    rows.push(reading("Fan ${i + 1} speed", be(msg, 4)?, "rpm"))
+                } else {
+                    warn("Ignoring unexpected Hydro Pro speed reply for fan ${i + 1}")
+                }
+            }
+        }
+        .PumpMode => {
+            let msg = hydro_pro_post(mut io, [0x33], 4, 4)?
+            let mode = match msg[3] {
+                0 => "quiet"
+                1 => "balanced"
+                2 => "performance"
+                _ => fail Error { message: "invalid pump mode reported by device" }
+            }
+            rows.push(reading("Pump mode", mode, ""))
+        }
+        .PumpSpeed => {
+            let msg = hydro_pro_post(mut io, [0x31], 5, 5)?
+            rows.push(reading("Pump speed", be(msg, 3)?, "rpm"))
+        }
+        _ => fail Error { message: "unsupported Hydro Pro diagnostic" }
+    }
+    move rows
+}
+
+priv fn hydro_pro_run(
+    d: Device, mut io: Transport, a: Action, o: Options,
+) -> Vec<Reading> needs { Native } fails { Error } {
+    match a.kind {
+        "initialize" => {
+            let mode: u8 = match std.text.ascii_lower_str(o.pump_mode ?? "balanced") {
+                "quiet" => 0
+                "balanced" => 1
+                "performance" => 2
+                _ => fail Error { message: "expected quiet, balanced or performance pump mode" }
+            }
+            let _ = hydro_pro_post(mut io, [0x32, mode], 5, 1)?
+            return hydro_pro_diagnose(d, mut io, .Firmware)?
+        }
+        "status" => {
+            let status: Vec<Reading> = []
+            let queries: Vec<CoolerDiagnostic> = [.LiquidTemperature, .FanSpeeds, .PumpMode, .PumpSpeed]
+            for q in queries { status.append_move(hydro_pro_diagnose(d, mut io, q)?) }
+            return move status
+        }
+        "fixed" | "profile" => {
+            let fans = hydro_pro_fans(d)
+            let start: u64 = 0
+            let end = fans
+            if a.channel != "fan" {
+                let n = if a.channel.starts_with("fan") { std.num.parse_u64(a.channel[3..]) ?? 0 } else { 0 }
+                if n == 0 || n > fans {
+                    fail Error { message: "expected fan or fan1 to fan$fans" }
+                }
+                start = n - 1
+                end = n
+            }
+            for i in start..end {
+                let data: Vec<u8> = if a.kind == "fixed" {
+                    [0x42, i.to_u8(), std.num.min(a.duty, 100)]
+                } else {
+                    asetek_curve(0x40, i.to_u8(), a.points, 7)?
+                }
+                let _ = hydro_pro_post(mut io, data, 32, 1)?
+            }
+        }
+        "color" => hydro_pro_lighting(mut io, a, o.effect_speed())?
+        _ => fail Error { message: "unsupported operation for ${d.description}" }
+    }
+    []
+}
+
+priv fn hydro_pro_lighting(
+    mut io: Transport, a: Action, speed: str,
+) needs { Native } fails { Error } {
+    let index: u64 = match speed {
+        "slower" => 0
+        "normal" => 1
+        "faster" => 2
+        _ => fail Error { message: "expected slower, normal or faster" }
+    }
+    for c in a.colors {
+        if c.len() != 3 { fail Error { message: "expected an RGB color" } }
+    }
+    let start: u8 = 0x55
+    let timing: Vec<u8> = []
+    let minimum: u64 = 1
+    match a.mode {
+        "alert" => {
+            if a.colors.len() < 3 { fail Error { message: "alert requires three colors" } }
+            let data: Vec<u8> = [0x5f, 30, 0, 40, 0, 50, 0]
+            for i in 0..3u64 { data.append_copy(a.colors[i]) }
+            let _ = hydro_pro_post(mut io, data, 6, 1)?
+            let _ = hydro_pro_post(mut io, [0x5e, 1], 3, 1)?
+            return
+        }
+        "fixed" => {}
+        "shift" => { timing = [0x46, 0x28, 0x0f]; minimum = 2 }
+        "pulse" => { timing = [0x50, 0x37, 0x1e]; start = 0x52 }
+        "blinking" => { timing = [0x0f, 0x0a, 0x05]; start = 0x58 }
+        _ => fail Error { message: "unknown Hydro Pro lighting mode ${a.mode}" }
+    }
+    if a.colors.len() < minimum {
+        fail Error { message: "${a.mode} requires at least $minimum color(s)" }
+    }
+    // Fixed mode shifts between two copies of the same color.
+    let fixed = a.mode == "fixed"
+    let count = if fixed { 2u64 } else { std.num.min(a.colors.len(), 4) }
+    let data: Vec<u8> = [0x56, count.to_u8()]
+    for i in 0..count {
+        let color = if fixed { 0u64 } else { i }
+        data.append_copy(a.colors[color])
+    }
+    let _ = hydro_pro_post(mut io, data, 3, 1)?
+    if !timing.is_empty() { let _ = hydro_pro_post(mut io, [0x53, timing[index]], 3, 1)? }
+    let _ = hydro_pro_post(mut io, [start, 1], 3, 1)?
+}

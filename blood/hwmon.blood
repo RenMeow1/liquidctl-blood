@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+/// One Linux hardware monitor. Values are in native sysfs units.
+pub struct HwmonDevice { pub path: str }
+
+pub fn HwmonDevice.from_hidraw(address: str) -> Option<HwmonDevice> needs { std.sys.Fs } {
+    let path = hwmon_path(address) ?? return .None
+    .Some(HwmonDevice { path: move path })
+}
+
+pub fn HwmonDevice.name(hw: HwmonDevice) -> str {
+    std.path.file_name(hw.path) ?? ""
+}
+
+pub fn HwmonDevice.driver(hw: HwmonDevice) -> str needs { std.sys.Fs } fails { Error } {
+    let link = std.sys.Fs.read_link("${hw.path}/../../driver") ?? fail Error { message: "missing driver link" }
+    std.path.file_name(link) ?? fail Error { message: "invalid driver link" }
+}
+
+pub fn HwmonDevice.has_attribute(hw: HwmonDevice, name: str) -> bool needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name == "." || name == ".." { return false }
+    let info = std.sys.Fs.lstat(std.path.join(hw.path, name)) ?? return false
+    info.kind == .File
+}
+
+pub fn HwmonDevice.get_string(hw: HwmonDevice, name: str) -> str needs { std.sys.Fs } fails { Error } {
+    if !hw.has_attribute(name) { fail Error { message: "expected existing hwmon attribute" } }
+    let raw = std.sys.Fs.read_text(std.path.join(hw.path, name)) ?? fail Error { message: "reading $name" }
+    std.text.trim_end(raw)
+}
+
+pub fn HwmonDevice.read_int(hw: HwmonDevice, name: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    std.num.parse_i64(hw.get_string(name)?.trim()) ?? fail Error { message: "invalid reading in $name" }
+}
+
+pub fn HwmonDevice.write_int(hw: HwmonDevice, name: str, value: i64) needs { std.sys.Fs } fails { Error } {
+    if !hw.has_attribute(name) { fail Error { message: "expected existing hwmon attribute" } }
+    let path = std.path.join(hw.path, name)
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow) ?? fail Error { message: "opening $path" }
+    defer std.sys.Fs.close_quiet(move fd)
+    // sysfs consumes a single write and may disallow truncation.
+    std.sys.Fs.truncate(fd, 0) ?? ()
+    std.sys.Fs.write_all(fd, "$value") ?? fail Error { message: "writing $path" }
+}
+
+test "hwmon rejects traversal, links and missing attributes" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("hwmon")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let hw = HwmonDevice { path: tmp.path() }
+        std.sys.write_text(tmp.join("pwm1")?, "255\n")?
+        std.sys.Fs.symlink("pwm1", tmp.join("alias")?)?
+        for key in ["../pwm1", "/pwm1", "missing", "alias"] {
+            assert (try hw.write_int(key, 60)).is_err()
+        }
+        assert hw.read_int("pwm1")? == 255
+        hw.write_int("pwm1", 60)?
+        assert hw.read_int("pwm1")? == 60
+    }
+}

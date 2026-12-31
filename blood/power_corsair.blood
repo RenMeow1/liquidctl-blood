@@ -1,0 +1,246 @@
+// Corsair HXi and RMi. From liquidctl by Jonas Malaco, Sean Nelson,
+// notaz (Copyright 2016), realies and contributors.
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+@derive(Copy, Eq, Show)
+pub enum OcpMode { SingleRail, MultiRail }
+
+@derive(Copy, Eq, Show)
+pub enum FanControlMode { Hardware, Software }
+
+/// Uptime fields are measured in seconds.
+@derive(Copy, Eq, Show)
+pub struct CorsairDiagnostics {
+    pub current_uptime: u32
+    pub total_uptime: u32
+    pub fan_control: FanControlMode
+    pub ocp: OcpMode
+}
+
+pub fn CorsairDiagnostics.read(d: Device, mut io: Transport, o: Options)
+    -> CorsairDiagnostics needs { Native } fails { Error } {
+    if d.driver != "CorsairHidPsu" { fail Error { message: "expected a Corsair HXi/RMi PSU" } }
+    power_check_direct(d, o)?
+    CorsairDiagnostics.read_with(mut io)?
+}
+
+pub fn CorsairDiagnostics.read_with(mut io: Transport)
+    -> CorsairDiagnostics needs { Native } fails { Error } {
+    io.clear()?
+    CorsairDiagnostics {
+        current_uptime: psu_uptime(mut io, .MfrSpecificD2)?,
+        total_uptime: psu_uptime(mut io, .MfrSpecificD1)?,
+        fan_control: psu_fan_control(mut io)?,
+        ocp: psu_ocp(mut io)?,
+    }
+}
+
+priv fn psu_fan_control(mut io: Transport) -> FanControlMode needs { Native } fails { Error } {
+    match psu_read(mut io, .MfrSpecificF0, 1)?[0] {
+        0 => .Hardware
+        1 => .Software
+        v => fail Error { message: "unknown fan control mode $v" }
+    }
+}
+
+priv fn psu_ocp(mut io: Transport) -> OcpMode needs { Native } fails { Error } {
+    match psu_read(mut io, .MfrSpecificD8, 1)?[0] {
+        1 => .SingleRail
+        2 => .MultiRail
+        v => fail Error { message: "unknown OCP mode $v" }
+    }
+}
+
+priv fn psu_uptime(mut io: Transport, cmd: PmbusCommand) -> u32 needs { Native } fails { Error } {
+    std.bytes.load_u32_le(psu_read(mut io, cmd, 4)?, 0)
+}
+
+priv fn psu_run(id: u16, mut io: Transport, a: Action, path: Option<str>, single: bool)
+    -> Vec<Reading> needs { Native, std.sys.Fs } fails { Error } {
+    match a.kind {
+        "initialize" => {
+            if path.is_some() {
+                warn("Corsair PSU is managed by hwmon. OCP and fan settings left unchanged.")
+            } else {
+                psu_handshake(mut io)?
+                psu_write(mut io, .MfrSpecificD8, if single { 1 } else { 2 })?
+                psu_write(mut io, .MfrSpecificF0, 0)?
+            }
+        }
+        "status" => {
+            if path is .Some(root) { return psu_kernel_status(id, root)? }
+            return psu_direct_status(id, mut io)?
+        }
+        "fixed" => {
+            if a.channel != "fan" { fail Error { message: "expected fan channel" } }
+            psu_write(mut io, .MfrSpecificF0, 1)?
+            psu_write(mut io, .FanCommand1, std.num.clamp(a.duty, 30, 100))?
+        }
+        _ => fail Error { message: "unsupported Corsair PSU operation" }
+    }
+    []
+}
+
+priv fn psu_reply(mut io: Transport, request: [u8], size: u64)
+    -> Vec<u8> needs { Native } fails { Error } {
+    power_send(mut io, request)?
+    let reply = io.read_min(64, 2)?
+    if reply[0] != request[0] || reply[1] != request[1] {
+        let expected = std.enc.hex_str(request[0..2])
+        let actual = std.enc.hex_str(reply.slice(0, 2))
+        fail Error { message: "unexpected Corsair PSU response (expected $expected, received $actual). Pause other PSU monitors and retry" }
+    }
+    if reply.len() < 2 + size { fail Error { message: "short Corsair PSU response to ${request[1]}" } }
+    reply.slice(2, 2 + size)
+}
+
+priv fn psu_handshake(mut io: Transport) needs { Native } fails { Error } {
+    let _ = psu_reply(mut io, [0xfe, 3], 0)?
+}
+
+priv fn psu_read(mut io: Transport, cmd: PmbusCommand, size: u64)
+    -> Vec<u8> needs { Native } fails { Error } {
+    psu_reply(mut io, [2 | WriteBit.Read.bit(), cmd.code()], size)?
+}
+
+priv fn psu_write(mut io: Transport, cmd: PmbusCommand, value: u8) needs { Native } fails { Error } {
+    let _ = psu_reply(mut io, [2 | WriteBit.Write.bit(), cmd.code(), value], 0)?
+}
+
+priv fn psu_sensor(mut io: Transport, cmd: PmbusCommand) -> f64 needs { Native } fails { Error } {
+    linear_to_float(std.bytes.load_u16_le(psu_read(mut io, cmd, 2)?, 0), .None)
+}
+
+// Only page-independent registers can safely be retried after a stale reply.
+// A cold HXi bridge first needs the handshake, which leaves fan/OCP modes alone.
+priv fn psu_global_sensor(mut io: Transport, cmd: PmbusCommand) -> f64 needs { Native } fails { Error } {
+    power_send(mut io, [2 | WriteBit.Read.bit(), cmd.code()])?
+    let reply = io.read_min(64, 2)?
+    if reply[0] != 3 || reply[1] != cmd.code() {
+        io.clear()?
+        if (reply[0] == 2 || reply[0] == 3) && reply[1] == 0xfe { psu_handshake(mut io)? }
+        return psu_sensor(mut io, cmd)?
+    }
+    linear_to_float(le(reply, 2)?, .None)
+}
+
+priv fn psu_diagnostics(mut io: Transport, vin: f64) -> Vec<Reading> needs { Native } fails { Error } {
+    let rows: Vec<Reading> = [
+        reading("Current uptime", psu_uptime(mut io, .MfrSpecificD2)?, "s"),
+        reading("Total uptime", psu_uptime(mut io, .MfrSpecificD1)?, "s"),
+        reading("VRM temperature", psu_sensor(mut io, .ReadTemperature1)?, "°C"),
+        reading("Case temperature", psu_sensor(mut io, .ReadTemperature2)?, "°C"),
+    ]
+    let fan = if psu_fan_control(mut io)? is .Software { "Software" } else { "Hardware" }
+    rows.push(reading("Fan control mode", fan, ""))
+    rows.push(reading("Fan speed", psu_sensor(mut io, .ReadFanSpeed1)?, "rpm"))
+    rows.push(reading("Input voltage", vin, "V"))
+    let ocp = if psu_ocp(mut io)? is .SingleRail { "Single rail" } else { "Multi rail" }
+    rows.push(reading("+12V OCP mode", ocp, ""))
+    move rows
+}
+
+priv const PSU_RAILS: [str; 3] = ["+12V", "+5V", "+3.3V"]
+
+priv fn psu_rails(mut io: Transport) -> Vec<Reading> needs { Native } fails { Error } {
+    let rows: Vec<Reading> = []
+    for i in 0..3u64 {
+        psu_write(mut io, .Page, i.to_u8())?
+        let voltage = psu_sensor(mut io, .ReadVout)?
+        let current = psu_sensor(mut io, .ReadIout)?
+        let watts = psu_sensor(mut io, .ReadPout)?
+        power_rail(mut rows, PSU_RAILS[i], voltage, current, watts)
+    }
+    move rows
+}
+
+priv fn psu_direct_status(id: u16, mut io: Transport) -> Vec<Reading> needs { Native } fails { Error } {
+    io.clear()?
+    let vin = psu_global_sensor(mut io, .ReadVin)?
+    if vin <= 0.0 { fail Error { message: "invalid Corsair PSU input voltage $vin V" } }
+    let watts = psu_global_sensor(mut io, .MfrSpecificEe)?
+    if watts < 0.0 { fail Error { message: "invalid Corsair PSU output power $watts W" } }
+    let rows = psu_diagnostics(mut io, vin) catch {
+        Error { message } => {
+            warn("Corsair PSU reporting power only. Additional telemetry unavailable: $message")
+            return psu_totals(id, [reading("Input voltage", vin, "V")], vin, watts)?
+        }
+    }
+    // Only a complete group of rail readings can be trusted. Always restore page zero.
+    let rails = psu_rails(mut io) catch {
+        Error { message } => {
+            warn("Corsair PSU rail readings unavailable: $message")
+            []
+        }
+    }
+    psu_write(mut io, .Page, 0) catch {
+        Error { message } => warn("Corsair PSU could not restore the default rail: $message")
+    }
+    rows.append_move(move rails)
+    psu_totals(id, move rows, vin, watts)?
+}
+
+priv fn psu_kernel_status(id: u16, root: str) -> Vec<Reading> needs { std.sys.Fs } fails { Error } {
+    let vin = hwmon(root, "in0_input")?.to_f64() * 1e-3
+    let rows: Vec<Reading> = [
+        reading("VRM temperature", hwmon(root, "temp1_input")?.to_f64() * 1e-3, "°C"),
+        reading("Case temperature", hwmon(root, "temp2_input")?.to_f64() * 1e-3, "°C"),
+        reading("Fan speed", hwmon(root, "fan1_input")?, "rpm"),
+        reading("Input voltage", vin, "V"),
+    ]
+    for i in 0..3u64 {
+        let voltage = hwmon(root, "in${i + 1}_input")?.to_f64() * 1e-3
+        let current = hwmon(root, "curr${i + 2}_input")?.to_f64() * 1e-3
+        let watts = hwmon(root, "power${i + 2}_input")?.to_f64() * 1e-6
+        power_rail(mut rows, PSU_RAILS[i], voltage, current, watts)
+    }
+    psu_totals(id, move rows, vin, hwmon(root, "power1_input")?.to_f64() * 1e-6)?
+}
+
+priv fn psu_totals(id: u16, move rows: Vec<Reading>, vin: f64, watts: f64)
+    -> Vec<Reading> fails { Error } {
+    let input = estimate_corsair_input_power(id, vin, watts)?.round_ties_even()
+    if input <= 0.0 { fail Error { message: "invalid PSU input power estimate" } }
+    rows.push(reading("Total power output", watts, "W"))
+    rows.push(reading("Estimated input power", input, "W"))
+    rows.push(reading("Estimated efficiency", (watts / input * 100.0).round_ties_even(), "%"))
+    move rows
+}
+
+/// Interpolate between the 115 V and 230 V quadratic curves from liquidctl.
+/// The low-load estimates are less accurate, particularly on the HX1500i and HX1000i (2022).
+pub fn estimate_corsair_input_power(id: u16, vin: f64, watts: f64) -> f64 fails { Error } {
+    if !vin.is_finite() || !watts.is_finite() { fail Error { message: "invalid voltage or wattage" } }
+    let coefficients: [[f64; 3]; 2] = match id {
+        0x1c05 => [[0.00013153276902318052, 1.0118732314945875, 9.783796618886313],
+                   [9.268856467314546e-05, 1.0183515407387007, 8.279822175342481]], // Corsair HX750i
+        0x1c06 => [[0.00011552923724840388, 1.0111311876704099, 12.015296651918918],
+                   [8.126644224872423e-05, 1.0176256272095185, 10.29064044237385]], // Corsair HX850i
+        0x1c07 => [[9.48609754417109e-05, 1.017050986526972, 11.619826520447452],
+                   [9.649987544008507e-05, 1.0018241767296636, 12.759957859756842]], // Corsair HX1000i
+        0x1c08 => [[6.244705156199815e-05, 1.0234738310580973, 15.293509559389241],
+                   [5.9413179794350966e-05, 1.0023670927127724, 15.886126793547152]], // Corsair HX1200i
+        0x1c23 => [[9.930197967499293e-05, 1.003634953854399, 13.956713659543981],
+                   [4.716701557627399e-05, 1.031689131040792, 8.562560345390088]], // Corsair HX1200i ATX 3.1
+        0x1c27 => [[8.701178559061476e-05, 1.0119502460041445, 12.725770701505295],
+                   [3.4692421780176756e-05, 1.0391630676290817, 7.429785098514605]], // Corsair HX1200i ATX 3.1 #2
+        0x1c0a => [[0.00017323493381072683, 1.004704472168603, 12.376592422281606],
+                   [0.0001241313631031037, 1.0284317478987164, 9.465259079360674]], // Corsair RM650i
+        0x1c0b => [[0.00015013694263596336, 1.0047044721686027, 14.28068356417111],
+                   [0.00010460621468919797, 1.0173089573727216, 11.495900706372142]], // Corsair RM750i
+        0x1c0c => [[0.00012280002467981107, 1.0159421430340847, 13.555472968718759],
+                   [8.816054254801031e-05, 1.0234738318592156, 10.832902491655597]], // Corsair RM850i
+        0x1c0d => [[0.00010018433053123574, 1.0272313660072225, 14.092187353321624],
+                   [8.600634771656125e-05, 1.0289245073649413, 13.701515390258626]], // Corsair RM1000i
+        0x1c1e => [[0.00012038623467957958, 0.9899868099948035, 13.125601514017152],
+                   [8.725695209710315e-05, 1.0017598021499974, 9.789546063300154]], // Corsair HX1000i (2022)
+        0x1c1f => [[6.605968230747892e-05, 1.0125991461405333, 17.96728350708451],
+                   [4.634428233657273e-05, 1.0183515407387007, 16.559644350684962]], // Corsair HX1500i
+        _ => fail Error { message: "unknown Corsair PSU $id" }
+    }
+    let square = watts * watts
+    let low = coefficients[0][0] * square + coefficients[0][1] * watts + coefficients[0][2]
+    let high = coefficients[1][0] * square + coefficients[1][1] * watts + coefficients[1][2]
+    low + (high - low) * (vin - 115.0) / 115.0
+}

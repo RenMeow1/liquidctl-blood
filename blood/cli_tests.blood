@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+namespace liquidrs
+
+priv fn virtual_device() -> Device {
+    Device {
+        description: "Virtual Bus Device", vendor_id: 0x1234, product_id: 0xabcd,
+        bus: "virtual", address: "virtual_address", driver: "VirtualBusDevice"
+    }
+}
+
+priv fn simulate(args: str, devices: Vec<Device>, readings: Vec<Reading>) -> str fails { Error } {
+    provide { std.sys.Stdio.Capture } {
+        let cli = parse(args.split(" "))?
+        run(cli, devices, false) { _d, _a, _o => .Ok(readings.clone()) }?
+        std.sys.Stdio.Capture.stdout_text() ?? fail Error { message: "invalid output" }
+    }
+}
+
+test "list and status JSON retain types, optional fields and stable keys" {
+    let d = virtual_device()
+    let listed = std.json.Value.parse(simulate("--bus virtual list --json", [d.clone()], [])?)?.at(0)?
+    assert listed.len() == 10
+    assert listed.get("vendor_id")?.as_u64() == .Some(0x1234)
+    assert listed.get("release_number")?.is_null()
+    assert listed.get("serial_number")?.is_null()
+    assert listed.get("port")?.is_null()
+    assert listed.get("address")?.as_str() == .Some("virtual_address")
+    let bulk = Device { bus: "usb1", address: "11" }
+    assert std.json.Value.parse(device_json(bulk))?.get("address")?.as_u64() == .Some(11)
+    assert std.json.Value.parse(device_json(bulk))?.get("product_id")?.is_null()
+    let rows: Vec<Reading> = [reading("Temperature", 30.4f64, "°C"), reading("Animation", std.json.Value.Null, ""), reading("Hardware mode", true, "")]
+    let report = std.json.Value.parse(simulate("status --json", [d.clone()], rows)?)?.at(0)?.get("status")?
+    assert report.at(0)?.get("value")?.as_f64() == .Some(30.4)
+    assert report.at(1)?.get("value")?.is_null()
+    assert report.at(2)?.get("value")?.as_bool() == .Some(true)
+    assert simulate("set pump speed 70 --json", [d.clone()], [])? == "[]\n"
+    assert simulate("list --json", [], [])? == "[]\n"
+    assert simulate("list", [], [])? == "No matching devices found.\n"
+}
+
+test "profiles use percentages except for Commander Pro" {
+    let cli = parse("-m Kraken set FAN speed 20 30 30 50 --vendor 0X1E71 --product 170e --release 10 --pick 0 --usb-port 1.2.3".split(" "))?
+    assert cli.filter.vendor == .Some(0x1e71)
+    assert cli.filter.usb_port == .Some([1,2,3])
+    assert cli.filter.pick == .Some(0)
+    let a = cli.action_for(virtual_device())?
+    assert a.channel == "fan" && a.points.len() == 2 && a.points[1].duty == 50
+    let rpm = parse("set fan2 speed 25 1250 40 2000".split(" "))?
+    assert (try rpm.action_for(virtual_device())).is_err()
+    assert rpm.action_for(Device { driver: "CommanderPro" })?.kind == "rpm"
+    for bad in ["set pump speed 101", "set fan speed 25 80 30", "set pump speed 256 100", "set fan speed", "initialize any", "list --bogus", "list --vendor x1", "list --usb-port 1.300"] {
+        assert (try parse(bad.split(" "))).is_err()
+    }
+}
+
+test "options combine before and after the setting" {
+    let cli = parse("-vg --unsafe=smbus,DDR4_temperature set sync color FIXED 0080ff --speed SLOWER --direction backwards --alert-color #ff0000 --fan-mode 1:DC,2:pwm,1:auto".split(" "))?
+    assert cli.options.verbose && cli.options.debug && cli.options.backward
+    assert cli.options.alert_color == .Some([255,0,0])
+    assert cli.options.effect_speed() == "slower"
+    assert cli.options.fan_mode.get(1)? == "auto"
+    assert cli.action.colors == [[0,128,255]]
+    cli.options.require("ddr4_temperature")?
+    assert (try cli.options.require("smbus_write")).is_err()
+    assert (try fan_mode_parser("3:pwm", .Some(2))).is_err()
+    let screen = parse(["set","LCD","screen","STATIC","a file.png","--direction=right"])?
+    assert screen.options.orientation == .Some(3) && screen.action.value == .Some("a file.png")
+}
+
+test "filtered pick and global device index must refer to same device" {
+    let f = Filter { description: .Some("krAKen"), vendor: .Some(0x1e71), pick: .Some(1) }
+    let catalog = models()
+    let hit = f.select(catalog)?
+    assert hit.len() == 1 && hit[0].product_id == 0x1715
+    f.device = .Some(1)
+    assert (try f.select(catalog)).is_err()
+    f.device = .Some(catalog.index_of(hit[0])?)
+    assert f.select(catalog)? == hit
+    let bus = Filter { address: .Some("51") }
+    assert bus.matches(Device { bus: "i2c-0", address: "0x51" })
+    assert !bus.matches(Device { bus: "hid", address: "0x51" })
+}
+
+test "multiple matches block settings and implicit initialization" {
+    let ds: Vec<Device> = [virtual_device(), virtual_device()]
+    assert (try simulate("initialize", ds, [])).is_err()
+    assert (try simulate("set fan speed 50", ds, [])).is_err()
+    assert (try simulate("status", [], [])).is_err()
+    assert std.json.Value.parse(simulate("initialize all --json", ds, [])?)?.len() == 2
+}
+
+test "multi-device failure suppresses partial JSON" {
+    provide { std.sys.Stdio.Capture } {
+        let cli = parse(["status", "--json"])?
+        let result = try run(cli, [virtual_device(), Device {}], false) { d, _a, _o =>
+            if d.driver.is_empty() { .Err(Error { message: "read failure" }) } else { .Ok([]) }
+        }
+        assert result.is_err()
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "control characters cannot style terminal output" {
+    let d = Device { description: "Fan\n\x1b[31m", serial_number: .Some("a\tb") }
+    let out = simulate("list -v", [d], [])?
+    assert !out.contains("\x1b") && out.contains("Fan  [31m") && out.contains("a b")
+}
+
+test "Kraken report to aligned CLI output" {
+    provide { std.sys.Host, Native } {
+        let d = Device { description: "NZXT Kraken X", product_id: 0x170e, driver: "Kraken2" }
+        let io = Transport { replies: [padded([0,30,9,0x05,0xdb,0x0a,0x8e], 64)?] }
+        let state: Map<str,str> = Map.new()
+        let a = Action { kind: "status" }
+        let rows = d.execute_with(mut io, a, Options {}, mut state)?
+        assert io.writes.is_empty()
+        let out = status_text(d, rows, a, false)
+        assert out == "NZXT Kraken X\n  Liquid temperature    30.9 °C\n  Fan speed             1499 rpm\n  Pump speed            2702 rpm\n\n"
+    }
+}
