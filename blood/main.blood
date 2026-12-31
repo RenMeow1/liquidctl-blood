@@ -15,13 +15,13 @@ priv fn print_out(text: str) needs { std.sys.Stdio } fails { Error } {
 
 // Buffer JSON until every controller has completed. Human output can show
 // successful readings even when another controller fails.
-priv fn run(cli: Cli, devices: Vec<Device>, styled: bool,
+priv fn run(cli: Cli, devices: Vec<Device>, term: Terminal,
     execute: (Device, Action, Options) -> Result<Vec<Reading>, Error>)
     needs { std.sys.Stdio } fails { Error } {
     let results: Vec<str> = []
     let errors: Vec<str> = []
     if cli.action.kind == "list" {
-        if !cli.json { return print_out(list_text(devices, cli.filter, cli.options.verbose, styled))? }
+        if !cli.json { return print_out(list_text(devices, cli.filter, cli.options.verbose, term))? }
         for d in devices { results.push(device_json(d)) }
     } else {
         if devices.is_empty() { fail Error { message: "no device matches available drivers and selection criteria" } }
@@ -37,7 +37,7 @@ priv fn run(cli: Cli, devices: Vec<Device>, styled: bool,
                 std.sys.Stdio.eprintln("${d.driver} ${plain(d.bus)} at ${plain(d.address)} · ${std.text.show(a)}")
             }
             match execute(d, a, cli.options) {
-                .Ok(rows) if !cli.json => print_out(status_text(d, rows, a, styled))?
+                .Ok(rows) if !cli.json => print_out(status_text(d, rows, a, term))?
                 .Ok(rows) if a.kind == "initialize" || a.kind == "status" => results.push(status_json(d, rows))
                 .Ok(_) => ()
                 .Err(e) => errors.push("${plain(d.description)}: ${e.message}")
@@ -52,24 +52,29 @@ priv fn run(cli: Cli, devices: Vec<Device>, styled: bool,
 }
 
 priv fn command(cli: Cli) needs { Native, I2c, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
-    if cli.action.kind == "help" { return print_out("$HELP\n")? }
-    if cli.action.kind == "version" { return print_out("liquidctl 0.1.0\n")? }
+    let term = if cli.json { Terminal {} } else { terminal(1) }
+    if cli.action.kind == "help" { return print_out(help_text(term.color))? }
+    if cli.action.kind == "version" { return print_out("liquidctl 0.1.1\n")? }
     let devices = cli.filter.discover(cli.options)?
-    let styled = Native.tty() == 1 && std.sys.Env.var("NO_COLOR").is_none() && std.sys.Env.var("TERM") != .Some("dumb")
-    run(cli, devices, styled) { d, a, o => try d.execute(a, o) }?
+    run(cli, devices, term) { d, a, o => try d.execute(a, o) }?
+}
+
+priv fn print_error(message: str) needs { Native, std.sys.Env, std.sys.Stdio } {
+    let prefix = style("liquidctl:", "1;31", terminal(2).color)
+    std.sys.Stdio.eprintln("$prefix $message")
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Native, I2cHost, I2c.Live } {
         let cli = parse(std.os.args()) catch {
             Error { message } => {
-                std.sys.Stdio.eprintln("liquidctl: ${plain(message)}")
+                print_error(plain(message))
                 return 2
             }
         }
         command(cli) catch {
             Error { message } => {
-                std.sys.Stdio.eprintln("liquidctl: $message")
+                print_error(message)
                 return 1
             }
         }

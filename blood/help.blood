@@ -69,3 +69,29 @@ Examples:
   liquidctl set sync color fixed 0080ff
   liquidctl set lcd screen brightness 75
 """
+
+// Keep a single help text for terminals, pagers and the option inventory.
+priv fn help_text(color: bool) -> str {
+    if !color { return "$HELP\n" }
+    let lines: Vec<str> = []
+    for line in std.text.lines(HELP) {
+        if line.ends_with(":") {
+            lines.push(style(line, "1;36", true))
+        } else if line.starts_with("Usage: ") {
+            let title = style("Usage:", "1;36", true)
+            lines.push("$title${line[6..line.len()]}")
+        } else if line.starts_with("  ") && !line.starts_with("          ") {
+            let text = std.text.trim_start(line)
+            let pad = std.text.repeat(" ", line.len() - text.len())
+            if (try std.text.split_once(text, "  ")) is .Ok(pair) {
+                let label = style(pair.before, "1", true)
+                lines.push("$pad$label  ${pair.after}")
+            } else {
+                let label = style(text, "1", true)
+                lines.push("$pad$label")
+            }
+        } else { lines.push(line.clone()) }
+    }
+    let body = std.text.join(lines, "\n")
+    "$body\n"
+}

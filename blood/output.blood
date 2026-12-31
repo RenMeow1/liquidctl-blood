@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 namespace liquidrs
 
+@derive(Copy)
+priv struct Terminal {
+    interactive: bool = false
+    color: bool = false
+}
+
+priv fn terminal(fd: i32) -> Terminal needs { Native, std.sys.Env } {
+    if std.sys.Env.var("TERM") == .Some("dumb") { return Terminal {} }
+    let mode = Native.tty(fd)
+    Terminal { interactive: mode != 0, color: mode == 2 && std.sys.Env.var("NO_COLOR").is_none() }
+}
+
 // A USB serial string may contain terminal escapes.
 pub fn plain(text: str) -> str {
     let out = ""
@@ -76,18 +88,28 @@ priv fn metadata(mut out: str, key: str, text: str, styled: bool) {
     out.push("  ${plain(text)}\n")
 }
 
-priv fn list_text(devices: Vec<Device>, f: Filter, verbose: bool, styled: bool) -> str {
-    if devices.is_empty() { return "No matching devices found.\n" }
+priv fn list_text(devices: Vec<Device>, f: Filter, verbose: bool, term: Terminal) -> str {
+    let styled = term.color
     let empty = Filter {}
+    if devices.is_empty() {
+        let message = style("No matching devices found.", "1;33", styled)
+        if !term.interactive { return "$message\n" }
+        let hint = if f == empty { "Check the connection and device permissions." }
+            else { "Run liquidctl list without filters to see all devices." }
+        return "$message\n  $hint\n"
+    }
     let label = if f != empty && f.device.is_none() { "Result" } else { "Device" }
     let out = ""
     for i in 0..devices.len() {
         let d = devices[i]
         if verbose && i > 0 { out.push("\n") }
-        let index = f.device ?? i
+        let index = f.device ?? (f.pick ?? i)
         out.push(style("$label #$index", "36;1", styled))
         out.push("  ")
         out.push(style(plain(d.description), "1", styled))
+        if term.interactive && d.experimental {
+            out.push(style("  experimental", "33", styled))
+        }
         out.push("\n")
         if !verbose { continue }
         if d.vendor_id != 0 || d.product_id != 0 {
@@ -97,13 +119,18 @@ priv fn list_text(devices: Vec<Device>, f: Filter, verbose: bool, styled: bool) 
         }
         if d.serial_number is .Some(s) && !s.is_empty() { metadata(mut out, "Serial", s, styled) }
         let loc = "${d.bus}  ${d.address}"
+        if term.interactive {
+            metadata(mut out, "Bus", d.bus, styled)
+            metadata(mut out, "Address", d.address, styled)
+        }
         if d.port is .Some(port) {
             let parts: Vec<str> = []
             for p in port { parts.push("$p") }
-            loc.push("  port ")
-            loc.push(std.text.join(parts, "."))
+            let path = std.text.join(parts, ".")
+            if term.interactive { metadata(mut out, "Port", path, styled) }
+            else { loc.push("  port $path") }
         }
-        metadata(mut out, "Location", loc, styled)
+        if !term.interactive { metadata(mut out, "Location", loc, styled) }
         metadata(mut out, "Driver", d.driver, styled)
         if d.hwmon is .Some(p) { metadata(mut out, "hwmon", p, styled) }
     }
@@ -125,8 +152,39 @@ priv fn reading_value(row: Reading) -> str {
     row.value.encode()
 }
 
-priv fn status_text(d: Device, rows: Vec<Reading>, a: Action, styled: bool) -> str {
-    let name = style(plain(d.description), "1;36", styled)
+// Group by what is measured. Colors identify units, never alarm thresholds.
+priv fn section(r: Reading) -> str {
+    match r.unit {
+        "°C" => "Temperature"
+        "rpm" | "dL/h" | "dB" => "Cooling"
+        "W" | "A" | "V" => "Power"
+        _ if r.key.ends_with("duty") || r.key.ends_with("control mode") => "Cooling"
+        _ if r.key.ends_with("efficiency") || r.key.ends_with("OCP mode") => "Power"
+        _ => "Device"
+    }
+}
+
+priv fn section_color(group: str) -> str {
+    match group {
+        "Temperature" => "1;33"
+        "Cooling" => "1;36"
+        "Power" => "1;35"
+        _ => "1"
+    }
+}
+
+priv fn duty_bar(r: Reading, term: Terminal) -> str {
+    if !term.interactive || r.unit != "%" || !r.key.ends_with("duty") { return "" }
+    let x = r.value.as_f64() ?? return ""
+    if x < 0.0 || x > 100.0 { return "" }
+    let n = ((x + 5.0) / 10.0).to_u64()
+    let filled = style(std.text.repeat("█", n), "36", term.color)
+    let empty = style(std.text.repeat("░", 10 - n), "2", term.color)
+    "  $filled$empty"
+}
+
+priv fn status_text(d: Device, rows: Vec<Reading>, a: Action, term: Terminal) -> str {
+    let name = style(plain(d.description), "1;36", term.color)
     if rows.is_empty() {
         let ch = plain(a.channel)
         let message = match a.kind {
@@ -136,31 +194,56 @@ priv fn status_text(d: Device, rows: Vec<Reading>, a: Action, styled: bool) -> s
             "profile" | "rpm" => "Updated $ch curve"
             _ => "$ch · ${plain(a.mode)}"
         }
-        return "$name  $message\n"
+        let code = if a.kind == "status" { "33" } else { "32" }
+        let result = style(message, code, term.color)
+        return "$name  $result\n"
     }
     let out = "$name\n"
     let width: u64 = 0
     let digits: u64 = 0
     let values: Vec<str> = []
+    let groups: Vec<str> = []
     for r in rows {
         let v = reading_value(r)
         width = std.num.max(width, std.text.char_count(r.key))
-        digits = std.num.max(digits, std.text.char_count(v))
-        values.push(move v)
-    }
-    for i in 0..rows.len() {
-        let r = rows[i]
-        out.push("  ")
-        std.text.push_pad_end(mut out, plain(r.key), width, std.text.Char(32))
-        out.push("    ")
-        let value = ""
-        std.text.push_pad_start(mut value, values[i], digits, std.text.Char(32))
-        out.push(style(value, "1", styled))
-        if !r.unit.is_empty() {
-            out.push(" ")
-            out.push(style(plain(r.unit), "2", styled))
+        if !term.interactive || r.value.as_f64().is_some() {
+            digits = std.num.max(digits, std.text.char_count(v))
         }
-        out.push("\n")
+        values.push(move v)
+        groups.push(section(r))
+    }
+    // Preserve the original row order for pipes and single-section reports.
+    let sections: Vec<str> = []
+    if term.interactive {
+        for group in ["Temperature", "Cooling", "Power", "Device"] {
+            if groups.contains(group) { sections.push(group.clone()) }
+        }
+    }
+    let grouped = sections.len() > 1
+    if !grouped { sections = [""] }
+    for group in sections {
+        if grouped {
+            out.push("  ")
+            out.push(style(group, section_color(group), term.color))
+            out.push("\n")
+        }
+        for i in 0..rows.len() {
+            if grouped && groups[i] != group { continue }
+            let r = rows[i]
+            out.push(if grouped { "    " } else { "  " })
+            std.text.push_pad_end(mut out, plain(r.key), width, std.text.Char(32))
+            out.push("    ")
+            let value = ""
+            std.text.push_pad_start(mut value, values[i], digits, std.text.Char(32))
+            let code = if r.value.is_null() { "2" } else { section_color(groups[i]) }
+            out.push(style(value, code, term.color))
+            if !r.unit.is_empty() {
+                out.push(" ")
+                out.push(style(plain(r.unit), "2", term.color))
+            }
+            out.push(duty_bar(r, term))
+            out.push("\n")
+        }
     }
     out.push("\n")
     move out

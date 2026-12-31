@@ -4,8 +4,8 @@
  
 -priv fn command(cli: Cli) needs { Native, I2c, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
 +priv fn command(cli: Cli) needs { Native, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Error } {
-     if cli.action.kind == "help" { return print_out("$HELP\n")? }
-@@ -62,3 +62,3 @@
+     let term = if cli.json { Terminal {} } else { terminal(1) }
+@@ -67,3 +67,3 @@
  pub fn main() -> u8 {
 -    provide { std.sys.Host, Native, I2cHost, I2c.Live } {
 +    provide { std.sys.Host, Native } {

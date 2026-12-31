@@ -11,7 +11,7 @@ priv fn virtual_device() -> Device {
 priv fn simulate(args: str, devices: Vec<Device>, readings: Vec<Reading>) -> str fails { Error } {
     provide { std.sys.Stdio.Capture } {
         let cli = parse(args.split(" "))?
-        run(cli, devices, false) { _d, _a, _o => .Ok(readings.clone()) }?
+        run(cli, devices, Terminal {}) { _d, _a, _o => .Ok(readings.clone()) }?
         std.sys.Stdio.Capture.stdout_text() ?? fail Error { message: "invalid output" }
     }
 }
@@ -92,7 +92,7 @@ test "multiple matches block settings and implicit initialization" {
 test "multi-device failure suppresses partial JSON" {
     provide { std.sys.Stdio.Capture } {
         let cli = parse(["status", "--json"])?
-        let result = try run(cli, [virtual_device(), Device {}], false) { d, _a, _o =>
+        let result = try run(cli, [virtual_device(), Device {}], Terminal {}) { d, _a, _o =>
             if d.driver.is_empty() { .Err(Error { message: "read failure" }) } else { .Ok([]) }
         }
         assert result.is_err()
@@ -114,7 +114,54 @@ test "Kraken report to aligned CLI output" {
         let a = Action { kind: "status" }
         let rows = d.execute_with(mut io, a, Options {}, mut state)?
         assert io.writes.is_empty()
-        let out = status_text(d, rows, a, false)
+        let out = status_text(d, rows, a, Terminal {})
         assert out == "NZXT Kraken X\n  Liquid temperature    30.9 °C\n  Fan speed             1499 rpm\n  Pump speed            2702 rpm\n\n"
     }
+}
+
+test "terminal status groups mixed readings and keeps field and unit alignment" {
+    let d = Device { description: "Cooler" }
+    let rows: Vec<Reading> = [
+        reading("Power", 8u16, "W"), reading("Fan duty", 60u16, "%"),
+        reading("Liquid", 30.9f64, "°C"), reading("Fan speed", 1200u16, "rpm"),
+        reading("Firmware", "1.2.3-beta", "")
+    ]
+    let a = Action { kind: "status" }
+    let out = status_text(d, rows, a, Terminal { interactive: true })
+    assert out == "Cooler\n  Temperature\n    Liquid       30.9 °C\n  Cooling\n    Fan duty       60 %  ██████░░░░\n    Fan speed    1200 rpm\n  Power\n    Power        8.00 W\n  Device\n    Firmware     1.2.3-beta\n\n"
+    let colored = status_text(d, rows, a, Terminal { interactive: true, color: true })
+    assert colored.contains("\x1b[1;33m30.9\x1b[0m")
+    assert colored.contains("\x1b[1;36m1200\x1b[0m")
+    assert colored.contains("\x1b[1;35m8.00\x1b[0m")
+    let piped = status_text(d, rows, a, Terminal {})
+    assert piped.starts_with("Cooler\n  Power") && !piped.contains("█") && !piped.contains("\x1b")
+    let json = std.json.Value.parse(status_json(d, rows))?
+    assert json.get("status")?.at(0)?.get("key")?.as_str() == .Some("Power")
+}
+
+test "duty meters are bounded and omit unavailable or unrelated values" {
+    let term = Terminal { interactive: true }
+    assert duty_bar(reading("Pump duty", 0u16, "%"), term) == "  ░░░░░░░░░░"
+    assert duty_bar(reading("Pump duty", 100u16, "%"), term) == "  ██████████"
+    assert duty_bar(reading("Pump duty", 101u16, "%"), term) == ""
+    assert duty_bar(reading("Pump duty", std.json.Value.Null, "%"), term) == ""
+    assert duty_bar(reading("Estimated efficiency", 90u16, "%"), term) == ""
+}
+
+test "terminal list uses filtered result numbers and separates bus information" {
+    let d = Device { description: "Controller", bus: "usb1", address: "7", port: .Some([1,3]), experimental: true }
+    let f = Filter { pick: .Some(2) }
+    let term = Terminal { interactive: true }
+    let out = list_text([d], f, true, term)
+    assert out.starts_with("Result #2  Controller  experimental\n")
+    assert out.contains("  Bus         usb1\n  Address     7\n  Port        1.3\n")
+    assert list_text([], f, false, term).contains("without filters")
+    assert list_text([], Filter {}, false, term).contains("connection")
+}
+
+test "help styles only headings and labels without changing the text" {
+    let out = help_text(true)
+    assert out.contains("\x1b[1;36mCommands:\x1b[0m")
+    assert out.contains("\x1b[1mlist\x1b[0m")
+    assert out.replace("\x1b[1;36m", "").replace("\x1b[1m", "").replace("\x1b[0m", "") == help_text(false)
 }

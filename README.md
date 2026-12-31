@@ -28,12 +28,16 @@ The following example uses a simulated Kraken X report from the test suite.
 
 ```text
 NZXT Kraken X
-  Liquid temperature    30.9 °C
-  Fan speed             1499 rpm
-  Pump speed            2702 rpm
+  Temperature
+    Liquid temperature    30.9 °C
+  Cooling
+    Fan speed             1499 rpm
+    Pump speed            2702 rpm
 ```
 
-Terminal output highlights device names and aligns readings. Redirecting output or setting `NO_COLOR` disables styling. For scripts, use `--json`. Lists include device metadata, and each status or initialization result includes the bus, address, description and an array of readings with `key`, `value` and `unit`. Errors go to stderr. A failed device operation exits with code 1 and suppresses partial JSON.
+In a terminal, mixed reports group readings by type. Yellow marks temperature, cyan marks cooling, and magenta marks power. These colors identify categories and do not indicate alarm thresholds. A duty reading such as `60 %  ██████░░░░` shows the controller's reported duty, independent of measured fan speed.
+
+Set `NO_COLOR` to keep the layout without colors. Redirected output and `TERM=dumb` use a plain list in driver order. For scripts, use `--json`. Lists include device metadata, and each status or initialization result includes the bus, address, description and an array of readings with `key`, `value` and `unit`. Errors go to stderr. A failed device operation exits with code 1 and suppresses partial JSON.
 
 ## Commands
 

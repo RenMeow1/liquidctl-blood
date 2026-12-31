@@ -20,7 +20,7 @@ pub extern service Native {
     fn next(h: u64, mut info: UsbInfo) -> i32 = "lr_next"
     fn field(h: u64, field: u8, mut out: [u8]) -> i32 = "lr_field"
     fn endpoint(h: u64, ep: u8) = "lr_endpoint"
-    fn tty() -> i32 = "lr_tty"
+    fn tty(fd: i32) -> i32 = "lr_tty"
     fn sleep(ms: u64) = "lr_sleep"
     fn warn(text: [u8]) = "lr_warn"
     fn receive(handle: u64, kind: u8, mut data: [u8]) -> i32 = "lr_receive"

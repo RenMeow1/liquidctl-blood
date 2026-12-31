@@ -33,11 +33,16 @@ void lr_warn(const uint8_t *s, size_t n) {
     fputc('\n', stderr);
 }
 
-int32_t lr_tty(void) {
+// 0 = redirected, 1 = plain console, 2 = ANSI-capable console.
+int32_t lr_tty(int32_t fd) {
 #ifdef _WIN32
-    return _isatty(1);
+    HANDLE handle = GetStdHandle(fd == 2 ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (!GetConsoleMode(handle, &mode)) return 0;
+    DWORD ansi = ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+    return ((mode & ansi) == ansi || SetConsoleMode(handle, mode | ansi)) ? 2 : 1;
 #else
-    return isatty(1);
+    return isatty(fd) ? 2 : 0;
 #endif
 }
 
