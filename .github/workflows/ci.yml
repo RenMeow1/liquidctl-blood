@@ -43,11 +43,30 @@ jobs:
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
           vcpkg install libusb:x64-windows hidapi:x64-windows
           $root = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
-          New-Item -ItemType Directory -Force blood/vendor
-          Copy-Item -Recurse "$root/include","$root/lib" blood/vendor
+          ./extra/windows/prepare.ps1
           "$root\bin" >> $env:GITHUB_PATH
-      - run: blood check
-      - run: blood lint
-      - run: blood test
-      - run: blood build --release liquidrs.main -o liquidctl
-      - run: ./liquidctl --version
+      - name: Check, test and build
+        working-directory: ${{ runner.os == 'Windows' && 'target/windows' || '.' }}
+        shell: bash
+        run: |
+          blood check
+          blood lint
+          blood test
+          blood build --release liquidrs.main -o liquidctl
+          ./liquidctl --version
+      - name: Package tested Unix executable
+        if: runner.os != 'Windows' && github.event_name == 'push'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            otool -L liquidctl
+            otool -l liquidctl | grep -A5 LC_BUILD_VERSION
+          else
+            ldd liquidctl
+          fi
+          tar czf "liquidctl-$(uname -s | tr A-Z a-z)-$(uname -m).tar.gz" liquidctl LICENSE.txt NOTICE.md README.md
+      - uses: actions/upload-artifact@v4
+        if: runner.os != 'Windows' && github.event_name == 'push'
+        with:
+          name: liquidctl-${{ runner.os }}-${{ runner.arch }}
+          path: liquidctl-*.tar.gz
+          if-no-files-found: error
