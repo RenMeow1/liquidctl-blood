@@ -91,7 +91,7 @@ The [USB catalog](blood/catalog.blood) contains all 100 upstream entries across 
 | --- | --- |
 | Linux | HIDAPI hidraw backend and libusb. Uses hwmon when available. Use `--direct-access` to bypass it. The optional [upstream udev rules](extra/linux/71-liquidctl.rules) grant local device access and can load i2c-dev. Review them before installing. |
 | macOS | Blood supports Apple Silicon. Install Xcode command line tools, HIDAPI and libusb. For Homebrew paths, see the `BLOOD_CC` wrapper in [CI](.github/workflows/ci.yml). |
-| Windows | Blood's x86-64 support is experimental. Use Clang and the MSVC build environment. Use the x64-windows-static-md vcpkg triplet for HIDAPI and libusb as in [CI](.github/workflows/ci.yml). In PowerShell run `./extra/windows/prepare.ps1` and build in `target/windows`. This omits Linux SMBus because Blood 0.0.28 rejects its service wiring on Windows. Bulk USB requires a compatible driver such as WinUSB. |
+| Windows | Blood's x86-64 support is experimental. Use Clang and the MSVC build environment. With vcpkg on PATH and `VCPKG_INSTALLATION_ROOT` set, run `./extra/windows/prepare.ps1` in PowerShell. It installs static HIDAPI and libusb libraries compatible with the Blood linker. Build in `target/windows`. This omits Linux SMBus because Blood 0.0.28 rejects its service wiring on Windows. Bulk USB requires a compatible driver such as WinUSB. |
 
 Linux x86-64 was exercised locally with simulated transfers and device enumeration. A Windows x64 build with the Linux SMBus service omitted passed CLI and empty-device enumeration checks under Wine. Native Windows, macOS and physical device control remain unverified. Blood 0.0.28 has no native FreeBSD or DragonFly BSD toolchain configured here.
 

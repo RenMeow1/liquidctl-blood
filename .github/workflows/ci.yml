@@ -41,17 +41,19 @@ jobs:
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-          vcpkg install libusb:x64-windows-static-md hidapi:x64-windows-static-md
           ./extra/windows/prepare.ps1
-      - name: Check, test and build
+      - name: Check and build
         working-directory: ${{ runner.os == 'Windows' && 'target/windows' || '.' }}
         shell: bash
         run: |
           blood check
           blood lint
-          blood test
           blood build --release liquidrs.main -o liquidctl
           ./liquidctl --version
+      - name: Run tests
+        working-directory: ${{ runner.os == 'Windows' && 'target/windows' || '.' }}
+        shell: bash
+        run: blood test
       - name: Package tested Unix executable
         if: runner.os != 'Windows' && github.event_name == 'push'
         run: |
