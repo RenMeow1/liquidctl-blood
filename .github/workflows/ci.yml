@@ -41,10 +41,8 @@ jobs:
           Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile "$env:RUNNER_TEMP/install.ps1"
           & "$env:RUNNER_TEMP/install.ps1" -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-          vcpkg install libusb:x64-windows hidapi:x64-windows
-          $root = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          vcpkg install libusb:x64-windows-static-md hidapi:x64-windows-static-md
           ./extra/windows/prepare.ps1
-          "$root\bin" >> $env:GITHUB_PATH
       - name: Check, test and build
         working-directory: ${{ runner.os == 'Windows' && 'target/windows' || '.' }}
         shell: bash

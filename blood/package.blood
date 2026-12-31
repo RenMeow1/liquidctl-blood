@@ -14,7 +14,7 @@ Package {
         windows: Link {
             include_dirs: ["vendor/include"]
             lib_dirs: ["vendor/lib"]
-            libs: ["libusb-1.0", "hidapi"]
+            libs: ["libusb-1.0", "hidapi", "setupapi", "cfgmgr32", "advapi32", "user32", "ole32", "uuid"]
         }
     }
 }

@@ -10,7 +10,7 @@ try {
     Get-ChildItem blood -File | Where-Object { $_.Name -notlike 'smbus*.blood' } | Copy-Item -Destination "$stage/blood"
     git apply --directory=$stage extra/windows/usb-only.patch
     if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare the USB-only entry point' }
-    $deps = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows"
+    $deps = "$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static-md"
     Copy-Item -Recurse -Force "$deps/include","$deps/lib" "$stage/blood/vendor/"
 } finally {
     Pop-Location
